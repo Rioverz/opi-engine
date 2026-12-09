@@ -540,8 +540,6 @@ impl CoreDriver for Xtensa<'_> {
 
             let mut reason = debug_cause.halt_reason();
             if reason == HaltReason::Breakpoint(BreakpointCause::Software) {
-                // The chip initiated this halt, therefore we need to update pc_written state
-                self.state.pc_written = false;
                 // Check if the breakpoint is a semihosting call
                 if let Some(cmd) = self.check_for_semihosting()? {
                     reason = HaltReason::Breakpoint(BreakpointCause::Semihosting(cmd));
@@ -571,6 +569,8 @@ impl CoreDriver for Xtensa<'_> {
         self.skip_breakpoint()?;
         self.interface.resume_core()?;
         self.common.status = CoreStatus::Running;
+        // A resume ends the halt the PC write was for.
+        self.state.pc_written = false;
         Ok(())
     }
 
