@@ -354,9 +354,6 @@ impl<'state, X: XlenMode> RiscvCore<'state, X> {
             let reason = match dcsr.cause() {
                 // An ebreak instruction was hit
                 1 => {
-                    // The chip initiated this halt, therefore we need to
-                    // update pc_written state
-                    self.state.pc_written = false;
                     if let Some(cmd) = self.check_for_semihosting()? {
                         HaltReason::Breakpoint(BreakpointCause::Semihosting(cmd))
                     } else {
@@ -784,6 +781,7 @@ impl<X: XlenMode> CoreDriver for RiscvCore<'_, X> {
         // Chip reset clears hardware breakpoint state
         self.state.hw_breakpoints_enabled = false;
         self.on_halted()?;
+        self.state.pc_written = false;
         let pc = self.interface.read_csr(0x7b1)?;
         Ok(CoreInformation { pc })
     }
