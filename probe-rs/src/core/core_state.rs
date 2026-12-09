@@ -247,6 +247,22 @@ impl CombinedCoreState {
         self.arch.jtag_tap_index()
     }
 
+    /// Returns the Cortex-M state cache and the common state of an M-profile core.
+    pub(crate) fn cortex_m_mut(&mut self) -> Option<(&mut CortexMState, &mut CommonCoreState)> {
+        match &mut self.arch {
+            ArchCoreState::Arm {
+                core: ArmCore::V6m(state) | ArmCore::V7m(state) | ArmCore::V8m(state),
+                ..
+            } => Some((state, &mut self.common)),
+            ArchCoreState::Arm {
+                core: ArmCore::V7a(_) | ArmCore::V7r(_) | ArmCore::V8a(_),
+                ..
+            }
+            | ArchCoreState::Riscv { .. }
+            | ArchCoreState::Xtensa { .. } => None,
+        }
+    }
+
     pub(crate) fn is_arm_core(&self) -> bool {
         matches!(self.arch, ArchCoreState::Arm { .. })
     }
