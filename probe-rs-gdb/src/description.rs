@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fmt::Write;
+use std::ops::Range;
 
 use probe_rs::config::MemoryRegion;
 use probe_rs::{
@@ -551,12 +552,44 @@ struct FlashRegion {
     blocksize: u64,
 }
 
-/// The whole address space as RAM, since any virtual address may be valid.
-fn full_ram_memory_map(address_size: usize) -> String {
-    let length = match address_size {
+/// The end of the address space of a core of this width (exclusive).
+fn address_space_end(address_size: usize) -> u64 {
+    match address_size {
         64 => u64::MAX,
         _ => u64::from(u32::MAX),
-    };
+    }
+}
+
+/// The ranges from 0 to `end` that no listed range covers, in ascending order.
+///
+/// Listed ranges may touch or overlap each other.
+fn uncovered_ranges(mut listed: Vec<Range<u64>>, end: u64) -> Vec<Range<u64>> {
+    listed.sort_by_key(|range| range.start);
+    let mut uncovered = Vec::new();
+    let mut covered_to = 0;
+    for range in listed {
+        let gap_end = range.start.min(end);
+        if covered_to < gap_end {
+            uncovered.push(covered_to..gap_end);
+        }
+        covered_to = covered_to.max(range.end);
+    }
+    if covered_to < end {
+        uncovered.push(covered_to..end);
+    }
+    uncovered
+}
+
+/// One memory map entry with no properties.
+fn memory_entry(kind: &str, range: &Range<u64>) -> String {
+    let start = range.start;
+    let length = range.end - range.start;
+    format!(r#"<memory type="{kind}" start="{start:#x}" length="{length:#x}"/>\n"#)
+}
+
+/// The whole address space as RAM, since any virtual address may be valid.
+fn full_ram_memory_map(address_size: usize) -> String {
+    let length = address_space_end(address_size);
 
     format!(
         r#"<?xml version="1.0"?>
@@ -595,6 +628,7 @@ pub fn gdb_memory_map(target: &Target, core_type: CoreType, isa: InstructionSet)
 "#.to_owned();
 
     let has_flash = !sectors.is_empty();
+    let mut listed = Vec::new();
     for region in &target.memory_map {
         let region_kind = match region {
             MemoryRegion::Ram(_) => "ram",
@@ -607,12 +641,8 @@ pub fn gdb_memory_map(target: &Target, core_type: CoreType, isa: InstructionSet)
             }
         };
         let range = region.address_range();
-        let start = range.start;
-        let length = range.end - range.start;
-        let region_entry =
-            format!(r#"<memory type="{region_kind}" start="{start:#x}" length="{length:#x}"/>\n"#);
-
-        xml_map.push_str(&region_entry);
+        xml_map.push_str(&memory_entry(region_kind, &range));
+        listed.push(range);
     }
 
     // Print deduplicated flash regions (GDB fails on overlapping regions)
@@ -626,6 +656,13 @@ pub fn gdb_memory_map(target: &Target, core_type: CoreType, isa: InstructionSet)
             r#"<memory type="flash" start="{start:#x}" length="{length:#x}"><property name="blocksize">{blocksize:#x}</property></memory>\n"#
         );
         xml_map.push_str(&region_entry);
+        listed.push(*start..start + length);
+    }
+
+    // GDB refuses any address outside the map, so the addresses the target data
+    // leaves out (system area, peripherals) are reported as RAM, as OpenOCD does
+    for range in uncovered_ranges(listed, address_space_end(address_size)) {
+        xml_map.push_str(&memory_entry("ram", &range));
     }
 
     xml_map.push_str("</memory-map>");

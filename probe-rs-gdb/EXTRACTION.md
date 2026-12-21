@@ -30,6 +30,9 @@ it with upstream. Upstream fixes to these files reach the crate only by hand.
   RV64, else 32.
 - Items used only by the upstream server are removed.
 - Pedantic lint fixes without `allow` (renames, merged armv7 arms).
+- The memory map lists every address the target data leaves out as `ram`, from 0 to
+  the end of the core's address space, as OpenOCD does: GDB refuses any address outside
+  the map, which upstream's map leaves out for the system area and peripherals.
 
 ## Licensing
 
@@ -41,4 +44,4 @@ license texts live at the repository root (`LICENSE-MIT`, `LICENSE-APACHE`).
 
 `tests/description.rs` describes every static register set probe-rs exports
 with its core types and ISAs, checks the no-panic cases above, and checks the
-memory map of a target with no regions.
+memory map of a target with no regions and of a target with regions and flash.
