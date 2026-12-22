@@ -589,11 +589,12 @@ pub(crate) fn path_matches(full_path: TypedPath, partial_path: TypedPath) -> boo
 #[cfg(test)]
 mod test {
     use crate::{
-        DebugInfo, DebugRegister, DebugRegisters, ObjectRef, VariableCache,
+        DebugError, DebugInfo, DebugRegister, DebugRegisters, ObjectRef, StackFrame, VariableCache,
         exception_handling::{
-            armv6m::ArmV6MExceptionHandler, armv7m::ArmV7MExceptionHandler,
-            exception_handler_for_core,
+            ExceptionInfo, ExceptionInterface, armv6m::ArmV6MExceptionHandler,
+            armv7m::ArmV7MExceptionHandler, exception_handler_for_core,
         },
+        get_object_reference,
         stack_frame::{StackFrameInfo, TestFormatter},
     };
 
@@ -1007,6 +1008,198 @@ mod test {
             .join("");
 
         insta::assert_snapshot!(printed_backtrace);
+    }
+
+    // Addresses in the nRF52833_xxAA_systick test program
+    const SYSTICK_BODY_PC: u32 = 0x4f2;
+    const SYSTICK_BODY_RETURN: u32 = 0x4ed;
+    const SYSTICK_CALL_PC: u32 = 0x4ea;
+    // A leaf that moves the stack by 8 and never saves LR
+    const LEAF_NEXT_PC: u32 = 0x50c;
+    const LEAF_RETURN: u32 = 0x50f;
+    const LEAF_CALLER_RETURN: u32 = 0x63f;
+    const LEAF_CALLER_PC: u32 = 0x63c;
+
+    const HANDLER_STACK: u32 = 0x2000_1000;
+    const EXCEPTION_FRAME: u32 = HANDLER_STACK + 16;
+    const LEAF_STACK: u32 = EXCEPTION_FRAME + 0x20;
+    const LEAF_CALLER_STACK: u32 = LEAF_STACK + 8;
+
+    // Registers of a core halted in the body of the SysTick handler
+    fn halted_in_systick() -> DebugRegisters {
+        let mut values = [0u32; 19];
+        values[7] = HANDLER_STACK;
+        values[13] = HANDLER_STACK;
+        values[14] = SYSTICK_BODY_RETURN;
+        values[15] = SYSTICK_BODY_PC;
+        values[16] = HANDLER_STACK;
+        values[18] = 0x2100_000f;
+        let registers = values.into_iter().enumerate().map(|(id, value)| {
+            let core_register = CORTEX_M_CORE_REGISTERS.core_register(id);
+            DebugRegister {
+                dwarf_id: Some(id as u16),
+                core_register,
+                value: Some(RegisterValue::U32(value)),
+            }
+        });
+        DebugRegisters(registers.collect())
+    }
+
+    // The handler's stack and exception frame over the leaf and its caller
+    fn systick_over_leaf(leaf_return: u32) -> MockMemory {
+        let mut memory = MockMemory::new();
+        memory.add_word_range(
+            HANDLER_STACK.into(),
+            &[
+                HANDLER_STACK + 8,
+                SYSTICK_BODY_RETURN,
+                LEAF_CALLER_STACK,
+                0xffff_fff9,
+                // Stacked R0-R3, R12, LR, PC and xPSR
+                0,
+                0,
+                0,
+                0,
+                0,
+                leaf_return,
+                LEAF_NEXT_PC,
+                0x2100_0000,
+                // The leaf's locals, then its caller's saved R7 and LR
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        memory
+    }
+
+    // Program counters of the walk, one for each function call. The frame of an inlined function
+    // comes before its caller's and has the real one, its caller has the call site.
+    fn walked_pcs(memory: &mut MockMemory, handler: &dyn ExceptionInterface) -> Vec<u32> {
+        const MAX_FRAMES: usize = 12;
+        let frames = load_test_elf_as_debug_info("debug-unwind-tests/nRF52833_xxAA_systick.elf")
+            .unwind(
+                memory,
+                halted_in_systick(),
+                handler,
+                Some(probe_rs_target::InstructionSet::Thumb2),
+                MAX_FRAMES,
+            )
+            .unwrap();
+        frames
+            .chunk_by(|inner, _| inner.is_inlined)
+            .map(|call| call[0].pc.try_into().unwrap())
+            .collect()
+    }
+
+    // The stacked PC minus one, for the handler frame and the leaf
+    const INTERRUPTED_PC: u32 = LEAF_NEXT_PC - 1;
+
+    #[test]
+    fn an_interrupted_leaf_unwinds_to_its_caller() {
+        let mut memory = systick_over_leaf(LEAF_CALLER_RETURN);
+
+        assert_eq!(
+            walked_pcs(&mut memory, &ArmV7MExceptionHandler),
+            [
+                SYSTICK_BODY_PC,
+                SYSTICK_CALL_PC,
+                INTERRUPTED_PC,
+                INTERRUPTED_PC,
+                LEAF_CALLER_PC,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_caller_without_a_return_address_rule_ends_the_unwind() {
+        let mut memory = MockMemory::new();
+        memory.add_word_range(HANDLER_STACK.into(), &[0, LEAF_RETURN]);
+
+        assert_eq!(
+            walked_pcs(&mut memory, &ArmV7MExceptionHandler),
+            [SYSTICK_BODY_PC, LEAF_NEXT_PC]
+        );
+    }
+
+    #[test]
+    fn only_the_interrupted_frame_may_lack_a_return_address_rule() {
+        let mut memory = systick_over_leaf(LEAF_RETURN);
+
+        assert_eq!(
+            walked_pcs(&mut memory, &ArmV7MExceptionHandler),
+            [
+                SYSTICK_BODY_PC,
+                SYSTICK_CALL_PC,
+                INTERRUPTED_PC,
+                INTERRUPTED_PC,
+                LEAF_NEXT_PC,
+            ]
+        );
+    }
+
+    // RAM, where the test program has no unwind information
+    const NO_DEBUG_INFO_PC: u32 = 0x2000_0100;
+
+    // Reports an exception at NO_DEBUG_INFO_PC, which interrupted the leaf
+    struct ExceptionWithoutDebugInfo;
+
+    impl ExceptionInterface for ExceptionWithoutDebugInfo {
+        fn exception_details(
+            &self,
+            _memory: &mut dyn MemoryInterface,
+            registers: &DebugRegisters,
+            _debug_info: &DebugInfo,
+        ) -> Result<Option<ExceptionInfo>, DebugError> {
+            let pc = registers.get_program_counter().and_then(|pc| pc.value);
+            if pc != Some(RegisterValue::U32(NO_DEBUG_INFO_PC)) {
+                return Ok(None);
+            }
+
+            let mut registers = registers.clone();
+            for (id, value) in [
+                (7, LEAF_CALLER_STACK),
+                (13, LEAF_STACK),
+                (14, LEAF_CALLER_RETURN),
+                (15, INTERRUPTED_PC),
+            ] {
+                registers.0[id].value = Some(RegisterValue::U32(value));
+            }
+            Ok(Some(ExceptionInfo {
+                raw_exception: 15,
+                description: "SysTick".to_string(),
+                handler_frame: StackFrame {
+                    id: get_object_reference(),
+                    function_name: "SysTick".to_string(),
+                    source_location: None,
+                    registers,
+                    pc: RegisterValue::U32(INTERRUPTED_PC),
+                    frame_base: None,
+                    is_inlined: false,
+                    local_variables: None,
+                    canonical_frame_address: None,
+                },
+            }))
+        }
+    }
+
+    #[test]
+    fn a_leaf_interrupted_by_a_handler_without_debug_info_unwinds_to_its_caller() {
+        let mut memory = MockMemory::new();
+        memory.add_word_range(HANDLER_STACK.into(), &[0, NO_DEBUG_INFO_PC + 3]);
+        memory.add_word_range(LEAF_CALLER_STACK.into(), &[0, 0]);
+
+        assert_eq!(
+            walked_pcs(&mut memory, &ExceptionWithoutDebugInfo),
+            [
+                SYSTICK_BODY_PC,
+                NO_DEBUG_INFO_PC,
+                INTERRUPTED_PC,
+                INTERRUPTED_PC,
+                LEAF_CALLER_PC,
+            ]
+        );
     }
 
     #[test]
