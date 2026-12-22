@@ -703,7 +703,7 @@ impl<'probe> Armv7m<'probe> {
     ) -> Result<(), Error> {
         let start = Instant::now();
 
-        while !predicate(self.status()?) {
+        while !predicate(self.read_status()?) {
             if start.elapsed() >= timeout {
                 return Err(Error::Arm(ArmError::Timeout));
             }
@@ -720,35 +720,9 @@ impl<'probe> Armv7m<'probe> {
         self.fpb_revision = Some(ctrl.rev());
         Ok(ctrl)
     }
-}
 
-/// Returns the number of code comparators. Only FPB versions 1 and 2 are supported.
-fn fpb_units(reg: FpCtrl) -> Result<u32, Error> {
-    if reg.rev() == 0 || reg.rev() == 1 {
-        Ok(reg.num_code())
-    } else {
-        tracing::warn!(
-            "This chip uses FPBU revision {}, which is not yet supported. HW breakpoints are not available.",
-            reg.rev()
-        );
-        Err(Error::Arm(ArmError::Other(format!(
-            "This chip uses FPBU revision {}, which is not yet supported. HW breakpoints are not available.",
-            reg.rev()
-        ))))
-    }
-}
-
-impl CoreInterface for Armv7m<'_> {
-    fn wait_for_core_halted(&mut self, timeout: Duration) -> Result<(), Error> {
-        // Wait until halted state is active again.
-        self.wait_for_status(timeout, |s| s.is_halted())
-    }
-
-    fn core_halted(&mut self) -> Result<bool, Error> {
-        Ok(self.status()?.is_halted())
-    }
-
-    fn status(&mut self) -> Result<CoreStatus, Error> {
+    /// Reads the core status from DHCSR, and DFSR when halted
+    fn read_status(&mut self) -> Result<CoreStatus, Error> {
         let dhcsr = Dhcsr(self.memory.read_word_32(Dhcsr::get_mmio_address())?);
 
         if dhcsr.s_lockup() {
@@ -809,7 +783,7 @@ impl CoreInterface for Armv7m<'_> {
                     self.state.semihosting_command.take(),
                     self,
                 )?;
-                if let Some(command) = self.state.semihosting_command {
+                if let Some((_, command)) = self.state.semihosting_command {
                     reason = HaltReason::Breakpoint(BreakpointCause::Semihosting(command));
                 }
 
@@ -828,6 +802,43 @@ impl CoreInterface for Armv7m<'_> {
         self.set_core_status(CoreStatus::Running);
 
         Ok(CoreStatus::Running)
+    }
+}
+
+/// Returns the number of code comparators. Only FPB versions 1 and 2 are supported.
+fn fpb_units(reg: FpCtrl) -> Result<u32, Error> {
+    if reg.rev() == 0 || reg.rev() == 1 {
+        Ok(reg.num_code())
+    } else {
+        tracing::warn!(
+            "This chip uses FPBU revision {}, which is not yet supported. HW breakpoints are not available.",
+            reg.rev()
+        );
+        Err(Error::Arm(ArmError::Other(format!(
+            "This chip uses FPBU revision {}, which is not yet supported. HW breakpoints are not available.",
+            reg.rev()
+        ))))
+    }
+}
+
+impl CoreInterface for Armv7m<'_> {
+    fn wait_for_core_halted(&mut self, timeout: Duration) -> Result<(), Error> {
+        // Wait until halted state is active again.
+        self.wait_for_status(timeout, |s| s.is_halted())
+    }
+
+    fn core_halted(&mut self) -> Result<bool, Error> {
+        Ok(self.status()?.is_halted())
+    }
+
+    fn status(&mut self) -> Result<CoreStatus, Error> {
+        let status = self.read_status()?;
+        if !status.is_halted() {
+            // The core can leave the call without the debugger, for example through a reset.
+            // `step` must keep the call, because it can halt at the same `BKPT` again.
+            self.state.semihosting_command = None;
+        }
+        Ok(status)
     }
 
     fn halt(&mut self, timeout: Duration) -> Result<CoreInformation, Error> {
@@ -964,7 +975,7 @@ impl CoreInterface for Armv7m<'_> {
             self.state.clear_pending_step();
             return Err(err);
         }
-        if self.status()? == CoreStatus::LockedUp {
+        if self.read_status()? == CoreStatus::LockedUp {
             self.halt(Duration::from_millis(100))?;
         }
 
