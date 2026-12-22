@@ -36,8 +36,9 @@ impl DebugInfo {
     ///   Note: [DWARF](https://dwarfstd.org) 6.4.4 - CIE defines the return register address
     ///   used in the `gimli::RegisterRule` tables for unwind operations.
     /// - The return address has an `Undefined` `gimli::RegisterRule`, which means the frame has no
-    ///   caller. The innermost frame is exempt, because a leaf function keeps its return address
-    ///   live in the register, so no rule is emitted to recover a value that was never saved.
+    ///   caller. The innermost frame and a frame that an exception interrupted are exempt, because
+    ///   a leaf function keeps its return address live in the register, so no rule is emitted to
+    ///   recover a value that was never saved.
     ///   This applies only where [`ExceptionInterface::return_address_recovery`] reports
     ///   [`ReturnAddressRecovery::UnwindInfo`].
     /// - Similarly, certain error conditions encountered in `StackFrameIterator` will also break out of the unwind loop.
@@ -110,7 +111,8 @@ struct Unwinder<'a, M: MemoryInterface> {
     /// The registers of the frame to unwind next.
     registers: DebugRegisters,
     stack_frames: Vec<StackFrame>,
-    /// The number of frames that reached the return address step of the DWARF unwind.
+    /// The number of frames that reached the return address step of the DWARF unwind, since the
+    /// start of the unwind or the last exception.
     unwound_frames: usize,
 }
 
@@ -466,6 +468,9 @@ impl<M: MemoryInterface> Unwinder<'_, M> {
     fn enter_exception_handler(&mut self, exception_info: ExceptionInfo) {
         self.registers = exception_info.handler_frame.registers.clone();
         self.stack_frames.push(exception_info.handler_frame);
+        // The exception saved the live registers of the frame it interrupted, so that frame is
+        // unwound like the innermost one.
+        self.unwound_frames = 0;
     }
 
     /// Sets the program counter of the calling frame from the return address of `frame`.
@@ -486,8 +491,9 @@ impl<M: MemoryInterface> Unwinder<'_, M> {
         );
 
         // DWARF 6.4.4: no rule for the return address means the frame has no caller. The
-        // innermost frame is exempt, because a leaf function keeps its return address live in
-        // the register and compilers emit no rule to recover what was never saved.
+        // innermost frame and an interrupted frame are exempt, because a leaf function keeps its
+        // return address live in the register and compilers emit no rule to recover what was
+        // never saved.
         if return_address_source == ReturnAddressSource::Undefined && self.unwound_frames > 0 {
             tracing::debug!(
                 "UNWIND: Stopped unwinding at {:#010x}, which has no rule for its return address.",
