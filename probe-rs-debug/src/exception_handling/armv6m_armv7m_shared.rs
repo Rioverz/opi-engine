@@ -41,7 +41,7 @@ bitfield! {
     // - 0xD: Return to Thread mode using Process SP.
     /// If true, return to Thread mode, else Handler mode.
     pub return_to_thread, _: 3;
-    /// If true, return to PSP, else MSP. We can ignore this, because the processor banks the correct value in the SP register.
+    /// If true, the exception frame is on PSP, else on MSP
     pub use_process_stack, _: 2;
     /// When `is_exception_flag` is 0xF, then the last two bits are always 0b01
     pub always_0b01, _: 1,0;
@@ -220,8 +220,15 @@ pub(crate) fn calling_frame_registers(
     memory: &mut dyn MemoryInterface,
     stackframe_registers: &DebugRegisters,
 ) -> Result<DebugRegisters, Error> {
+    // A handler runs on MSP and leaves PSP at the frame of a PSP thread
+    let frame_stack =
+        if ExcReturn(get_stack_frame_return_address(stackframe_registers)?).use_process_stack() {
+            RegisterRole::ProcessStackPointer
+        } else {
+            RegisterRole::StackPointer
+        };
     let exception_context_address: u32 =
-        stackframe_registers.get_register_value_by_role(&RegisterRole::StackPointer)? as u32;
+        stackframe_registers.get_register_value_by_role(&frame_stack)? as u32;
 
     // Get the values of the registers pushed onto the stack.
     let mut calling_stack_registers = vec![0u32; EXCEPTION_STACK_REGISTERS.len()];
@@ -236,6 +243,157 @@ pub(crate) fn calling_frame_registers(
             .get_register_mut_by_role(register_role)?
             .value = Some(RegisterValue::U32(calling_stack_registers[i]));
     }
+    // exception_details then moves it past the frame to the caller SP
+    calling_frame_registers
+        .get_register_mut_by_role(&RegisterRole::StackPointer)?
+        .value = Some(RegisterValue::U32(exception_context_address));
 
     Ok(calling_frame_registers)
+}
+
+#[cfg(test)]
+mod test {
+    use probe_rs::{
+        Endian, RegisterRole, RegisterValue,
+        architecture::arm::core::registers::cortex_m::CORTEX_M_CORE_REGISTERS, test::MockMemory,
+    };
+    use test_case::test_case;
+
+    use crate::{
+        DebugError, DebugInfo, DebugRegister, DebugRegisters,
+        exception_handling::{
+            ExceptionInfo, ExceptionInterface, armv6m::ArmV6MExceptionHandler,
+            armv7m::ArmV7MExceptionHandler,
+        },
+    };
+
+    // The hardware MSP, below the handler's entry stack pointer
+    const LIVE_MSP: u32 = 0x2001_ff80;
+    const MAIN_FRAME: u32 = 0x2001_ffa0;
+    const PROCESS_FRAME: u32 = 0x2000_4fc0;
+    const STACK_REALIGNED: u32 = 1 << 9;
+    const THUMB: u32 = 1 << 24;
+    const SYSTICK: u32 = 15;
+
+    // R0 to R3, R12, LR, PC and xPSR, as the core stacks them
+    const MAIN_WORDS: [u32; 7] = [0xa0, 0xa1, 0xa2, 0xa3, 0xac, 0xa1f, 0xa50];
+    const PROCESS_WORDS: [u32; 7] = [0xb0, 0xb1, 0xb2, 0xb3, 0xbc, 0xb1f, 0xb50];
+
+    // SysTick, entered with exc_return, its frame on either stack
+    fn unwind_systick(
+        handler: &dyn ExceptionInterface,
+        exc_return: u32,
+        psp: Option<u32>,
+        stacked_xpsr: u32,
+    ) -> Result<Option<ExceptionInfo>, DebugError> {
+        let mut values = [Some(0u32); 19];
+        values[13] = Some(MAIN_FRAME);
+        values[14] = Some(exc_return);
+        values[15] = Some(0x182);
+        values[16] = Some(LIVE_MSP);
+        values[17] = psp;
+        values[18] = Some(THUMB | SYSTICK);
+        let registers = values.into_iter().enumerate().map(|(id, value)| {
+            let core_register = CORTEX_M_CORE_REGISTERS.core_register(id);
+            DebugRegister {
+                dwarf_id: core_register.dwarf_id,
+                core_register,
+                value: value.map(RegisterValue::U32),
+            }
+        });
+        let registers = DebugRegisters(registers.collect());
+
+        let mut memory = MockMemory::new();
+        for (frame, words) in [(MAIN_FRAME, MAIN_WORDS), (PROCESS_FRAME, PROCESS_WORDS)] {
+            let mut words = words.to_vec();
+            words.push(stacked_xpsr);
+            memory.add_word_range(frame.into(), &words);
+        }
+
+        handler.exception_details(&mut memory, &registers, &DebugInfo::empty(Endian::Little))
+    }
+
+    fn interrupted_registers(exception: &ExceptionInfo) -> Vec<u32> {
+        let roles = [
+            RegisterRole::Core("R0"),
+            RegisterRole::Core("R1"),
+            RegisterRole::Core("R2"),
+            RegisterRole::Core("R3"),
+            RegisterRole::Core("R12"),
+            RegisterRole::ReturnAddress,
+            RegisterRole::ProgramCounter,
+            RegisterRole::ProcessorStatus,
+            RegisterRole::StackPointer,
+        ];
+        let registers = &exception.handler_frame.registers;
+        roles
+            .iter()
+            .map(|role| registers.get_register_value_by_role(role).unwrap() as u32)
+            .collect()
+    }
+
+    // The unwinder steps an interrupt's stacked PC back by one
+    fn expected_registers(words: [u32; 7], stacked_xpsr: u32, sp: u32) -> Vec<u32> {
+        let mut expected = words.to_vec();
+        expected[6] -= 1;
+        expected.extend([stacked_xpsr, sp]);
+        expected
+    }
+
+    #[test_case(&ArmV6MExceptionHandler, 0xffff_fffd, false, 0x20; "v6-M")]
+    #[test_case(&ArmV6MExceptionHandler, 0xffff_fffd, true, 0x24; "v6-M, realigned")]
+    #[test_case(&ArmV7MExceptionHandler, 0xffff_fffd, false, 0x20; "v7-M")]
+    #[test_case(&ArmV7MExceptionHandler, 0xffff_fffd, true, 0x24; "v7-M, realigned")]
+    #[test_case(&ArmV7MExceptionHandler, 0xffff_ffed, false, 0x68; "v7-M, extended frame")]
+    #[test_case(&ArmV7MExceptionHandler, 0xffff_ffed, true, 0x6c; "v7-M, extended frame, realigned")]
+    fn an_interrupted_process_stack_thread_is_read_from_its_own_stack(
+        handler: &dyn ExceptionInterface,
+        exc_return: u32,
+        realigned: bool,
+        frame_size: u32,
+    ) {
+        let xpsr = if realigned {
+            THUMB | STACK_REALIGNED
+        } else {
+            THUMB
+        };
+
+        let exception = unwind_systick(handler, exc_return, Some(PROCESS_FRAME), xpsr);
+
+        assert_eq!(
+            interrupted_registers(&exception.unwrap().unwrap()),
+            expected_registers(PROCESS_WORDS, xpsr, PROCESS_FRAME + frame_size)
+        );
+    }
+
+    // Also without a PSP value, which this return does not need
+    #[test_case(&ArmV6MExceptionHandler, 0xffff_fff9, Some(PROCESS_FRAME), 0x20; "v6-M thread")]
+    #[test_case(&ArmV6MExceptionHandler, 0xffff_fff1, Some(PROCESS_FRAME), 0x20; "v6-M handler")]
+    #[test_case(&ArmV6MExceptionHandler, 0xffff_fff9, None, 0x20; "v6-M thread, no PSP value")]
+    #[test_case(&ArmV7MExceptionHandler, 0xffff_fff9, Some(PROCESS_FRAME), 0x20; "v7-M thread")]
+    #[test_case(&ArmV7MExceptionHandler, 0xffff_fff1, Some(PROCESS_FRAME), 0x20; "v7-M handler")]
+    #[test_case(&ArmV7MExceptionHandler, 0xffff_ffe9, Some(PROCESS_FRAME), 0x68; "v7-M thread, extended frame")]
+    #[test_case(&ArmV7MExceptionHandler, 0xffff_fff9, None, 0x20; "v7-M thread, no PSP value")]
+    fn code_interrupted_on_the_main_stack_is_read_from_the_main_stack(
+        handler: &dyn ExceptionInterface,
+        exc_return: u32,
+        psp: Option<u32>,
+        frame_size: u32,
+    ) {
+        let exception = unwind_systick(handler, exc_return, psp, THUMB);
+
+        assert_eq!(
+            interrupted_registers(&exception.unwrap().unwrap()),
+            expected_registers(MAIN_WORDS, THUMB, MAIN_FRAME + frame_size)
+        );
+    }
+
+    #[test_case(&ArmV6MExceptionHandler; "v6-M")]
+    #[test_case(&ArmV7MExceptionHandler; "v7-M")]
+    fn a_process_stack_frame_without_a_psp_value_is_an_error(handler: &dyn ExceptionInterface) {
+        let result = unwind_systick(handler, 0xffff_fffd, None, THUMB);
+
+        let error = result.err().expect("a missing PSP value").to_string();
+        assert!(error.contains("Please report this as a bug"), "{error}");
+    }
 }

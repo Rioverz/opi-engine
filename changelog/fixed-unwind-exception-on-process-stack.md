@@ -1,0 +1,1 @@
+Stack unwinding on ARMv6-M and ARMv7-M now reads the frame of an exception taken from a thread on the process stack (PSP) from that stack. Before, it read the main stack, so the interrupted function, such as an RTOS task, and its callers were wrong.
