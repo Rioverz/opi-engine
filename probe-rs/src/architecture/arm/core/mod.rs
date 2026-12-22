@@ -139,7 +139,7 @@ pub(crate) struct CortexMHaltContext {
     status: CoreStatus,
     pending_step: bool,
     pc_written: bool,
-    semihosting_command: Option<SemihostingCommand>,
+    semihosting_command: Option<(u32, SemihostingCommand)>,
 }
 
 /// The state cache of a Cortex-M core.
@@ -153,8 +153,8 @@ pub struct CortexMState {
 
     fp_present: bool,
 
-    /// The semihosting command that was decoded at the current program counter
-    semihosting_command: Option<SemihostingCommand>,
+    /// The semihosting command that was decoded last, and its program counter
+    semihosting_command: Option<(u32, SemihostingCommand)>,
 
     /// Set after issuing `C_STEP` until `CoreDriver::status()` reads the halt from DFSR.
     /// Cortex-M DFSR.HALTED is set for halt requests from both `C_HALT` and `C_STEP`, but it cannot

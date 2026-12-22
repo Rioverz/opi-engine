@@ -198,7 +198,7 @@ impl<'probe> Armv8m<'probe> {
                     self.state.semihosting_command.take(),
                     self,
                 )?;
-                if let Some(command) = self.state.semihosting_command {
+                if let Some((_, command)) = self.state.semihosting_command {
                     reason = HaltReason::Breakpoint(BreakpointCause::Semihosting(command));
                 }
 
@@ -314,7 +314,13 @@ impl CoreDriver for Armv8m<'_> {
     }
 
     fn status(&mut self) -> Result<crate::core::CoreStatus, Error> {
-        self.read_status(self.common.status.is_halted())
+        let status = self.read_status(self.common.status.is_halted())?;
+        if !status.is_halted() {
+            // The core can leave the call without the debugger, for example through a reset.
+            // `step` must keep the call, because it can halt at the same `BKPT` again.
+            self.state.semihosting_command = None;
+        }
+        Ok(status)
     }
 
     fn halt(&mut self, timeout: Duration) -> Result<CoreInformation, Error> {
