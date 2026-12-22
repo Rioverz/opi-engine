@@ -340,7 +340,7 @@ impl ExceptionReason {
             }
             ExceptionReason::MemoryManagementFault => {
                 if let Some(source) = Cfsr(memory.read_word_32(Cfsr::get_mmio_address())?)
-                    .usage_fault_description()?
+                    .memory_management_fault_description(memory)?
                 {
                     Ok(source)
                 } else {
@@ -641,4 +641,56 @@ fn get_stack_frame_return_address(stackframe_registers: &DebugRegisters) -> Resu
         .try_into()?;
 
     Ok(return_address)
+}
+
+#[cfg(test)]
+mod test {
+    use probe_rs::test::MockMemory;
+    use test_case::test_case;
+
+    use super::ArmV8MExceptionHandler as HANDLER;
+    use crate::exception_handling::ExceptionInterface;
+
+    const CFSR: u64 = 0xe000_ed28;
+    const MMFAR: u64 = 0xe000_ed34;
+    const MEM_MANAGE: u32 = 4;
+    const IACCVIOL: u32 = 1 << 0;
+    const DACCVIOL: u32 = 1 << 1;
+    const MMARVALID: u32 = 1 << 7;
+    const DIVBYZERO: u32 = 1 << 25;
+
+    #[test_case(
+        DACCVIOL | MMARVALID,
+        "MemManage Fault(Data access violation) at location: 0x20001234";
+        "data access with its address"
+    )]
+    #[test_case(
+        DACCVIOL | MMARVALID | DIVBYZERO,
+        "MemManage Fault(Data access violation) at location: 0x20001234";
+        "data access beside a stale usage fault"
+    )]
+    #[test_case(0, "MemManage Fault <Cause: Unknown>"; "no cause")]
+    fn a_mem_manage_fault_names_its_own_cause(cfsr: u32, expected: &str) {
+        let mut memory = MockMemory::new();
+        memory.add_word_range(CFSR, &[cfsr]);
+        memory.add_word_range(MMFAR, &[0x2000_1234]);
+
+        let description = HANDLER.exception_description(MEM_MANAGE, &mut memory);
+        assert_eq!(description.unwrap(), expected);
+    }
+
+    // The mock panics on a read of MMFAR, which is not in its memory
+    #[test_case(DACCVIOL, "MemManage Fault(Data access violation)"; "data access")]
+    #[test_case(
+        IACCVIOL,
+        "MemManage Fault(MPU or Execute Never (XN) default memory map access violation on an instruction fetch)";
+        "instruction fetch"
+    )]
+    fn a_mem_manage_fault_without_a_valid_address_names_no_address(cfsr: u32, expected: &str) {
+        let mut memory = MockMemory::new();
+        memory.add_word_range(CFSR, &[cfsr]);
+
+        let description = HANDLER.exception_description(MEM_MANAGE, &mut memory);
+        assert_eq!(description.unwrap(), expected);
+    }
 }
