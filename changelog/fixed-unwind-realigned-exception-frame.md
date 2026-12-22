@@ -1,0 +1,1 @@
+Stack unwinding on ARMv6-M and ARMv7-M now skips the padding word that the core adds when it realigns the stack on exception entry. Before, the stack pointer of the interrupted function came out 4 bytes too low, and its callers could be wrong.

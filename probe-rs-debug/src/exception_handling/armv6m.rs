@@ -153,15 +153,62 @@ impl ExceptionInterface for ArmV6MExceptionHandler {
 mod test {
     use pretty_assertions::assert_eq;
 
-    use super::ArmV6MExceptionHandler;
+    use super::{ArmV6MExceptionHandler, ArmV6MExceptionHandler as HANDLER};
     use probe_rs::{
-        RegisterValue,
-        architecture::arm::core::registers::cortex_m::{RA, XPSR},
+        Endian, RegisterRole, RegisterValue,
+        architecture::arm::core::registers::cortex_m::{CORTEX_M_CORE_REGISTERS, RA, XPSR},
         test::MockMemory,
     };
+    use test_case::test_case;
 
     use crate::exception_handling::ExceptionInterface;
-    use crate::{DebugRegister, DebugRegisters};
+    use crate::{DebugInfo, DebugRegister, DebugRegisters};
+
+    const EXCEPTION_FRAME: u32 = 0x2001_ffd0;
+    const STACK_REALIGNED: u32 = 1 << 9;
+    const SVCALL: u32 = 11;
+    const THUMB: u32 = 1 << 24;
+
+    // The interrupted stack pointer, with the stacked realign bit as given
+    fn interrupted_sp(exc_return: u32, realigned: bool) -> u32 {
+        let (stacked, live) = if realigned {
+            (STACK_REALIGNED, 0)
+        } else {
+            (0, STACK_REALIGNED)
+        };
+        let mut values = [0u32; 19];
+        values[13] = EXCEPTION_FRAME;
+        values[14] = exc_return;
+        values[15] = 0x182;
+        values[16] = EXCEPTION_FRAME;
+        // The live xPSR says the opposite of the stacked one
+        values[18] = THUMB | live | SVCALL;
+        let registers = values.into_iter().enumerate().map(|(id, value)| {
+            let core_register = CORTEX_M_CORE_REGISTERS.core_register(id);
+            DebugRegister {
+                dwarf_id: Some(id as u16),
+                core_register,
+                value: Some(RegisterValue::U32(value)),
+            }
+        });
+        let registers = DebugRegisters(registers.collect());
+
+        let mut memory = MockMemory::new();
+        memory.add_word_range(
+            EXCEPTION_FRAME.into(),
+            &[0, 0, 0, 0, 0, 0x17f, 0x180, THUMB | stacked],
+        );
+
+        let exception = HANDLER
+            .exception_details(&mut memory, &registers, &DebugInfo::empty(Endian::Little))
+            .unwrap()
+            .unwrap();
+        exception
+            .handler_frame
+            .registers
+            .get_register_value_by_role(&RegisterRole::StackPointer)
+            .unwrap() as u32
+    }
 
     #[test]
     fn exception_handler_reset_exception() {
@@ -215,5 +262,14 @@ mod test {
             .unwrap();
 
         assert_eq!(description, "<No active exception>")
+    }
+
+    #[test_case(true, 0x24; "realigned")]
+    #[test_case(false, 0x20; "aligned")]
+    fn the_interrupted_stack_pointer_skips_the_realign_word(realigned: bool, frame_size: u32) {
+        assert_eq!(
+            interrupted_sp(0xffff_fff9, realigned),
+            EXCEPTION_FRAME + frame_size
+        );
     }
 }
