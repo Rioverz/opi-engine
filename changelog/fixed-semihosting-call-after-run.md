@@ -1,0 +1,1 @@
+Fixed a semihosting call that was reported again after the core ran on, for example after a reset, or once the core runs again after a write to the program counter: the status of a running core forgets the call, and a halt reuses it only at the program counter it was read at.
