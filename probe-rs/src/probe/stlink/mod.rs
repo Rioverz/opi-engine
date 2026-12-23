@@ -867,15 +867,15 @@ impl<D: StLinkUsb> StLink<D> {
 
     // Limit log verbosity to "trace", to avoid spamming the log with read/write operations.
     #[tracing::instrument(level="trace", skip(self, data, apsel), fields(ap=apsel, length= data.len()))]
-    fn read_mem_32bit(
-        &mut self,
-        address: u32,
-        data: &mut [u8],
-        apsel: u8,
-    ) -> Result<(), DebugProbeError> {
+    fn read_mem_32bit(&mut self, address: u32, data: &mut [u8], apsel: u8) -> Result<(), ArmError> {
         // Do not attempt to read if there is no data to read.
         if data.is_empty() {
             return Ok(());
+        }
+
+        // Refused before any USB traffic, with the error the trait names
+        if !address.is_multiple_of(4) {
+            return Err(ArmError::alignment_error(address.into(), 4));
         }
 
         self.select_ap(apsel)?;
@@ -891,10 +891,6 @@ impl<D: StLinkUsb> StLink<D> {
             "Data length has to be a multiple of 4 for 32 bit reads"
         );
 
-        if !address.is_multiple_of(4) {
-            return Err(DebugProbeError::from(StlinkError::UnalignedAddress));
-        }
-
         retry_on_wait(|| {
             self.device.write(
                 &memory_command(commands::JTAG_READMEM_32BIT, address, data.len(), apsel),
@@ -904,7 +900,8 @@ impl<D: StLinkUsb> StLink<D> {
             )?;
 
             self.get_last_rw_status()
-        })?;
+        })
+        .map_err(DebugProbeError::from)?;
 
         tracing::trace!("Read ok");
 
@@ -912,15 +909,15 @@ impl<D: StLinkUsb> StLink<D> {
     }
 
     #[tracing::instrument(level="trace", skip(self, data, apsel), fields(ap=apsel, length= data.len()))]
-    fn read_mem_16bit(
-        &mut self,
-        address: u32,
-        data: &mut [u8],
-        apsel: u8,
-    ) -> Result<(), DebugProbeError> {
+    fn read_mem_16bit(&mut self, address: u32, data: &mut [u8], apsel: u8) -> Result<(), ArmError> {
         // Do not attempt to read if there is no data to read.
         if data.is_empty() {
             return Ok(());
+        }
+
+        // Refused before any USB traffic, with the error the trait names
+        if !address.is_multiple_of(2) {
+            return Err(ArmError::alignment_error(address.into(), 2));
         }
 
         self.select_ap(apsel)?;
@@ -932,10 +929,6 @@ impl<D: StLinkUsb> StLink<D> {
             "Data length has to be a multiple of 2 for 16 bit reads"
         );
 
-        if !address.is_multiple_of(2) {
-            return Err(DebugProbeError::from(StlinkError::UnalignedAddress));
-        }
-
         retry_on_wait(|| {
             self.device.write(
                 &memory_command(commands::JTAG_READMEM_16BIT, address, data.len(), apsel),
@@ -945,7 +938,8 @@ impl<D: StLinkUsb> StLink<D> {
             )?;
 
             self.get_last_rw_status()
-        })?;
+        })
+        .map_err(DebugProbeError::from)?;
 
         tracing::trace!("Read ok");
 
@@ -1009,15 +1003,15 @@ impl<D: StLinkUsb> StLink<D> {
         Ok(receive_buffer)
     }
 
-    fn write_mem_32bit(
-        &mut self,
-        address: u32,
-        data: &[u8],
-        apsel: u8,
-    ) -> Result<(), DebugProbeError> {
+    fn write_mem_32bit(&mut self, address: u32, data: &[u8], apsel: u8) -> Result<(), ArmError> {
         // Do not attempt to write if there is no data.
         if data.is_empty() {
             return Ok(());
+        }
+
+        // Refused before any USB traffic, with the error the trait names
+        if !address.is_multiple_of(4) {
+            return Err(ArmError::alignment_error(address.into(), 4));
         }
 
         self.select_ap(apsel)?;
@@ -1036,10 +1030,6 @@ impl<D: StLinkUsb> StLink<D> {
             "Data length has to be a multiple of 4 for 32 bit writes"
         );
 
-        if !address.is_multiple_of(4) {
-            return Err(DebugProbeError::from(StlinkError::UnalignedAddress));
-        }
-
         retry_on_wait(|| {
             self.device.write(
                 &memory_command(commands::JTAG_WRITEMEM_32BIT, address, data.len(), apsel),
@@ -1049,20 +1039,21 @@ impl<D: StLinkUsb> StLink<D> {
             )?;
 
             self.get_last_rw_status()
-        })?;
+        })
+        .map_err(DebugProbeError::from)?;
 
         Ok(())
     }
 
-    fn write_mem_16bit(
-        &mut self,
-        address: u32,
-        data: &[u8],
-        apsel: u8,
-    ) -> Result<(), DebugProbeError> {
+    fn write_mem_16bit(&mut self, address: u32, data: &[u8], apsel: u8) -> Result<(), ArmError> {
         // Do not attempt to write if there is no data.
         if data.is_empty() {
             return Ok(());
+        }
+
+        // Refused before any USB traffic, with the error the trait names
+        if !address.is_multiple_of(2) {
+            return Err(ArmError::alignment_error(address.into(), 2));
         }
 
         self.select_ap(apsel)?;
@@ -1076,10 +1067,6 @@ impl<D: StLinkUsb> StLink<D> {
             "Data length has to be a multiple of 2 for 16 bit writes"
         );
 
-        if !address.is_multiple_of(2) {
-            return Err(DebugProbeError::from(StlinkError::UnalignedAddress));
-        }
-
         retry_on_wait(|| {
             self.device.write(
                 &memory_command(commands::JTAG_WRITEMEM_16BIT, address, data.len(), apsel),
@@ -1089,7 +1076,8 @@ impl<D: StLinkUsb> StLink<D> {
             )?;
 
             self.get_last_rw_status()
-        })?;
+        })
+        .map_err(DebugProbeError::from)?;
 
         Ok(())
     }
@@ -2136,5 +2124,58 @@ mod test {
         });
         assert_eq!(calls, 2);
         assert!(matches!(result, Ok(7)));
+    }
+
+    // An unaligned 16 or 32-bit read or write is refused before the AP is
+    // selected, so no command goes out: AP 1 on a probe without multi-AP
+    // support would fail first. An aligned read on AP 0 goes out (the mock
+    // answers no write command, so writes have no aligned case).
+    #[test]
+    fn an_unaligned_access_is_refused_as_not_aligned_before_any_command() {
+        const ADDRESS: u32 = 0x2000_0000;
+        type Access = fn(&mut StLink<MockUsb>, u32, u8) -> Result<(), ArmError>;
+        let accesses: [(&str, u32, bool, Access); 4] = [
+            ("read 32", 4, true, |probe, address, ap| {
+                probe.read_mem_32bit(address, &mut [0; 4], ap)
+            }),
+            ("read 16", 2, true, |probe, address, ap| {
+                probe.read_mem_16bit(address, &mut [0; 2], ap)
+            }),
+            ("write 32", 4, false, |probe, address, ap| {
+                probe.write_mem_32bit(address, &[0; 4], ap)
+            }),
+            ("write 16", 2, false, |probe, address, ap| {
+                probe.write_mem_16bit(address, &[0; 2], ap)
+            }),
+        ];
+
+        for (name, alignment, served, access) in accesses {
+            let mut probe = MockUsb {
+                hw_version: 2,
+                jtag_version: 26,
+                swim_version: 0,
+                target_voltage_a0: 1.0,
+                _target_voltage_a1: 2.0,
+            }
+            .build();
+
+            for address in (1..alignment).map(|offset| ADDRESS + offset) {
+                let result = access(&mut probe, address, 1);
+
+                assert!(
+                    matches!(
+                        result,
+                        Err(ArmError::MemoryNotAligned(crate::memory::MemoryNotAlignedError {
+                            address: refused,
+                            alignment: required,
+                        })) if refused == u64::from(address) && required == alignment as usize
+                    ),
+                    "{name} {address:#x}: {result:?}"
+                );
+            }
+            if served {
+                assert!(access(&mut probe, ADDRESS, 0).is_ok(), "{name}");
+            }
+        }
     }
 }
