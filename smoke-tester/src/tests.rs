@@ -206,6 +206,38 @@ fn test_memory_access(dut: &DutDefinition, core: &mut Core) -> TestResult {
             ram_start + ram_size - 4,
             &[0x12, 0x34, 0x56, 0x78],
         )?;
+
+        // 200 halfwords take more than one 16-bit read and write on ST-Link V2 and V3.
+        const HALFWORDS: usize = 200;
+        if ram_size < 2 * HALFWORDS as u64 {
+            println!(
+                "Skip - RAM Start 16, region smaller than {} bytes",
+                2 * HALFWORDS
+            );
+            continue;
+        }
+
+        println!("Test - RAM Start 16 read, {HALFWORDS} halfwords");
+        let written: Vec<u16> = (0..HALFWORDS as u16).map(|i| 0x1100 + i).collect();
+        let bytes: Vec<u8> = written.iter().flat_map(|h| h.to_le_bytes()).collect();
+        core.write_8(ram_start, &bytes)?;
+        let mut halfwords = vec![0u16; HALFWORDS];
+        core.read_16(ram_start, &mut halfwords)?;
+        assert_eq!(
+            halfwords, written,
+            "Error reading {HALFWORDS} halfwords from address {ram_start:#010X}"
+        );
+
+        println!("Test - RAM Start 16 write, {HALFWORDS} halfwords");
+        let written: Vec<u16> = (0..HALFWORDS as u16).map(|i| 0xa500 + i).collect();
+        core.write_16(ram_start, &written)?;
+        let mut bytes = vec![0u8; 2 * HALFWORDS];
+        core.read_8(ram_start, &mut bytes)?;
+        let expected: Vec<u8> = written.iter().flat_map(|h| h.to_le_bytes()).collect();
+        assert_eq!(
+            bytes, expected,
+            "Error writing {HALFWORDS} halfwords to address {ram_start:#010X}"
+        );
     }
 
     Ok(())
