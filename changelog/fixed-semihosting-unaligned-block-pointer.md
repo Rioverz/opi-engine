@@ -1,0 +1,1 @@
+On Cortex-M through the shared debug port interface or an ST-Link, a semihosting call whose parameter block is not 4-byte aligned now decodes as `SemihostingCommand::Unknown` and sets r0 to -1, instead of making `Core::status()` fail. A refused exit call is now an unknown call, so a host that resumes unknown calls lets the target run on. On Armv7-A/R and RISC-V it still fails.

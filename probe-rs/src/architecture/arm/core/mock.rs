@@ -77,8 +77,18 @@ impl MockProbe {
 }
 
 impl MemoryInterface<ArmError> for MockProbe {
-    fn read_8(&mut self, _address: u64, _data: &mut [u8]) -> Result<(), ArmError> {
-        todo!()
+    /// Served from the expected read of the word holding the bytes, which must not cross it.
+    fn read_8(&mut self, address: u64, data: &mut [u8]) -> Result<(), ArmError> {
+        let offset = (address % 4) as usize;
+        assert!(
+            offset + data.len() <= 4,
+            "read_8 of {} bytes at {address:#x} crosses a word",
+            data.len()
+        );
+        let mut word = [0];
+        self.read_32(address - offset as u64, &mut word)?;
+        data.copy_from_slice(&word[0].to_le_bytes()[offset..offset + data.len()]);
+        Ok(())
     }
 
     fn read_16(&mut self, _address: u64, _data: &mut [u16]) -> Result<(), ArmError> {
@@ -92,8 +102,6 @@ impl MemoryInterface<ArmError> for MockProbe {
                 self.address_to_reg_num(address)
             );
         }
-
-        assert_eq!(data.len(), 1);
 
         let expected_op = self.expected_ops.remove(0);
 
@@ -114,6 +122,8 @@ impl MemoryInterface<ArmError> for MockProbe {
         if let Some(error) = expected_op.error {
             return Err(error);
         }
+        // A refused read may be longer; a read that succeeds is one word
+        assert_eq!(data.len(), 1);
         data[0] = expected_op.value;
 
         Ok(())

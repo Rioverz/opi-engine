@@ -66,7 +66,8 @@ pub enum SemihostingCommand {
     /// The target indicated that it would like to read the value of errno.
     Errno(ErrnoRequest),
 
-    /// The target indicated that it would like to run a semihosting operation which we don't support yet.
+    /// The target indicated that it would like to run a semihosting operation which we don't support yet,
+    /// or whose parameter block could not be read because its address is not aligned.
     Unknown(UnknownCommandDetails),
 }
 
@@ -142,7 +143,7 @@ impl std::fmt::Display for SemihostingCommand {
     }
 }
 
-/// Details of a semihosting operation that we don't support yet
+/// Details of a semihosting operation that we don't support yet, or whose parameter block is not aligned
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
 pub struct UnknownCommandDetails {
     /// The semihosting operation requested
@@ -606,6 +607,26 @@ pub fn decode_semihosting_syscall(
 
     tracing::debug!("Semihosting found r0={operation:#x} r1={parameter:#x}");
 
+    // A block pointer refused as not aligned decodes as unknown with
+    // status -1, as any unknown call (every other error stays an error)
+    match decode_call(core, operation, parameter) {
+        Err(Error::MemoryNotAligned(error)) => {
+            tracing::warn!("Semihosting operation={operation:#x} block not read: {error}");
+            write_status(core, -1)?;
+            Ok(SemihostingCommand::Unknown(UnknownCommandDetails {
+                operation,
+                parameter,
+            }))
+        }
+        decoded => decoded,
+    }
+}
+
+fn decode_call(
+    core: &mut dyn CoreInterface,
+    operation: u32,
+    parameter: u32,
+) -> Result<SemihostingCommand, Error> {
     // This is defined by the ARM Semihosting Specification:
     // <https://github.com/ARM-software/abi-aa/blob/main/semihosting/semihosting.rst#semihosting-operations>
 
@@ -808,7 +829,14 @@ fn param<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::architecture::arm::{
+        ArmError,
+        core::{CortexMState, armv7m::Armv7m, mock::MockProbe},
+        sequences::DefaultArmSequence,
+    };
+    use crate::core::{CommonCoreState, CoreDriver};
     use crate::test::MockMemory;
+    use crate::{BreakpointCause, CoreStatus, HaltReason};
 
     const ADDRESS: u32 = 0x2000_0000;
 
@@ -849,6 +877,144 @@ mod tests {
         };
 
         assert_eq!(string.read(&mut memory).unwrap().len(), MAX_STRING_LEN);
+    }
+
+    // Debug registers, ARMv7-M ARM (DDI 0403E.e) C1.6
+    const DHCSR: u64 = 0xE000_EDF0;
+    const DCRSR: u64 = 0xE000_EDF4;
+    const DCRDR: u64 = 0xE000_EDF8;
+    const DFSR: u64 = 0xE000_ED30;
+    const MVFR0: u64 = 0xE000_EF40;
+    const S_HALT: u32 = 1 << 17;
+    // DHCSR.C_DEBUGEN: a core whose debug was not reset since the attach
+    const C_DEBUGEN: u32 = 1 << 0;
+    const S_REGRDY: u32 = 1 << 16;
+    const REGWNR: u32 = 1 << 16;
+    const DFSR_BKPT: u32 = 1 << 1;
+    const DFSR_CLEAR_ALL: u32 = 0b11111;
+    const R0: u32 = 0;
+    const R1: u32 = 1;
+    const FAILED: u32 = -1i32 as u32;
+
+    const SYS_CLOSE: u32 = 0x02;
+    const SYS_EXIT_EXTENDED: u32 = 0x20;
+    const ADP_STOPPED_APPLICATIONEXIT: u32 = 0x20026;
+
+    fn expect_register_read(probe: &mut MockProbe, register: u32, value: u32) {
+        probe.expected_write(DCRSR, register);
+        probe.expected_read(DHCSR, S_REGRDY);
+        probe.expected_read(DCRDR, value);
+    }
+
+    // Decodes r0 = operation, r1 = parameter on an Armv7-M core halted at a
+    // BKPT. The probe takes the r0 and r1 reads, then only the accesses
+    // `then` lists, in order: any other access, or a listed one left over,
+    // panics.
+    fn decode(
+        operation: u32,
+        parameter: u32,
+        then: impl FnOnce(&mut MockProbe),
+    ) -> Result<SemihostingCommand, Error> {
+        let mut probe = MockProbe::new(0);
+        probe.expected_read(DHCSR, S_HALT);
+        probe.expected_read(DFSR, DFSR_BKPT);
+        probe.expected_write(DFSR, DFSR_CLEAR_ALL);
+        probe.expected_read(MVFR0, 0);
+        expect_register_read(&mut probe, R0, operation);
+        expect_register_read(&mut probe, R1, parameter);
+        then(&mut probe);
+        let mut state = CortexMState::new();
+        let mut common = CommonCoreState::new(0);
+        let mut core = Armv7m::new(
+            Box::new(probe),
+            &mut state,
+            &mut common,
+            DefaultArmSequence::create(),
+        )
+        .unwrap();
+        decode_semihosting_syscall(&mut core)
+    }
+
+    // The debug port refuses an unaligned word read before any bus access;
+    // the probe stands in for it. r0 = -1 is the only write.
+    #[test]
+    fn an_unaligned_word_block_refused_as_not_aligned_is_unknown_with_r0_failed() {
+        const PARAMETER: u32 = ADDRESS + 1;
+        let command = decode(SYS_CLOSE, PARAMETER, |probe| {
+            let refused = ArmError::alignment_error(PARAMETER.into(), 4);
+            probe.expected_error(PARAMETER.into(), true, refused);
+            probe.expected_write(DCRDR, FAILED);
+            probe.expected_write(DCRSR, REGWNR | R0);
+            probe.expected_read(DHCSR, S_REGRDY);
+        })
+        .unwrap();
+
+        assert_eq!(
+            command,
+            SemihostingCommand::Unknown(UnknownCommandDetails {
+                operation: SYS_CLOSE,
+                parameter: PARAMETER,
+            })
+        );
+    }
+
+    // newlib's exit call with an unaligned block, seen by status() on a
+    // core halted at its BKPT 0xAB: still halted at a semihosting call
+    // the debugger cannot decode, r0 = -1 the only write
+    #[test]
+    fn status_at_an_exit_call_whose_block_is_refused_is_an_unknown_call() {
+        const PC: u32 = 15;
+        const CALL_AT: u32 = 0x0800_0102;
+        const BKPT_0XAB: u32 = 0xBEAB << 16;
+        let mut probe = MockProbe::new(0);
+        probe.expected_read(DHCSR, S_HALT);
+        probe.expected_read(DFSR, DFSR_BKPT);
+        probe.expected_write(DFSR, DFSR_CLEAR_ALL);
+        probe.expected_read(MVFR0, 0);
+        probe.expected_read(DHCSR, S_HALT | C_DEBUGEN);
+        probe.expected_read(DFSR, DFSR_BKPT);
+        probe.expected_write(DFSR, DFSR_CLEAR_ALL);
+        expect_register_read(&mut probe, PC, CALL_AT);
+        probe.expected_read(u64::from(CALL_AT & !3), BKPT_0XAB);
+        expect_register_read(&mut probe, R0, SYS_EXIT_EXTENDED);
+        expect_register_read(&mut probe, R1, ADP_STOPPED_APPLICATIONEXIT);
+        let block = u64::from(ADP_STOPPED_APPLICATIONEXIT);
+        probe.expected_error(block, true, ArmError::alignment_error(block, 4));
+        probe.expected_write(DCRDR, FAILED);
+        probe.expected_write(DCRSR, REGWNR | R0);
+        probe.expected_read(DHCSR, S_REGRDY);
+        let mut state = CortexMState::new();
+        let mut common = CommonCoreState::new(0);
+        let mut core = Armv7m::new(
+            Box::new(probe),
+            &mut state,
+            &mut common,
+            DefaultArmSequence::create(),
+        )
+        .unwrap();
+
+        let status = core.status().unwrap();
+
+        let unknown = SemihostingCommand::Unknown(UnknownCommandDetails {
+            operation: SYS_EXIT_EXTENDED,
+            parameter: ADP_STOPPED_APPLICATIONEXIT,
+        });
+        assert_eq!(
+            status,
+            CoreStatus::Halted(HaltReason::Breakpoint(BreakpointCause::Semihosting(
+                unknown
+            )))
+        );
+    }
+
+    // A lost probe on an aligned block is still an error, with no r0 write
+    #[test]
+    fn a_failed_read_of_an_aligned_block_is_an_error() {
+        let result = decode(SYS_CLOSE, ADDRESS, |probe| {
+            probe.expected_error(ADDRESS.into(), true, ArmError::Timeout);
+        });
+
+        assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
     }
 
     #[test]
