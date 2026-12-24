@@ -909,9 +909,7 @@ impl CoreDriver for Armv6m<'_> {
         // The highest 3 bits of the address have to be zero, otherwise the breakpoint cannot
         // be set at the address.
         if addr >= 0x2000_0000 {
-            return Err(Error::Arm(ArmError::Other(format!(
-                "Unsupported address {addr:#08x} for HW breakpoint. Breakpoint must be at address < 0x2000_0000."
-            ))));
+            return Err(Error::Arm(ArmError::UnsupportedBreakpointAddress(addr)));
         }
 
         let mut value = BpCompx(0);
