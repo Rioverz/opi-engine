@@ -578,8 +578,12 @@ impl ZeroTerminatedString {
             let mut from = self.address as u64;
 
             while bytes.len() < MAX_STRING_LEN {
-                core.read(from, &mut buf)?;
-                if let Some(end) = buf.iter().position(|&x| x == 0) {
+                let end = match core.read(from, &mut buf) {
+                    Ok(()) => buf.iter().position(|&x| x == 0),
+                    // The block can run past the end of readable memory
+                    Err(_) => read_in_small_reads(core, from, &mut buf)?,
+                };
+                if let Some(end) = end {
                     bytes.extend_from_slice(&buf[..end]);
                     complete = true;
                     break;
@@ -596,6 +600,34 @@ impl ZeroTerminatedString {
 
         Ok(bytes)
     }
+}
+
+/// Reads `buf` from `address` in bytes up to the first word boundary, then in words,
+/// and stops at the first zero, whose offset it returns. The first read that fails
+/// gives the error.
+fn read_in_small_reads(
+    core: &mut dyn MemoryInterface,
+    address: u64,
+    buf: &mut [u8],
+) -> Result<Option<usize>, Error> {
+    const WORD_BYTES: usize = 4;
+
+    let mut offset = 0;
+    while offset < buf.len() {
+        let at = address + offset as u64;
+        let size = if at.is_multiple_of(WORD_BYTES as u64) && buf.len() - offset >= WORD_BYTES {
+            WORD_BYTES
+        } else {
+            1
+        };
+        let chunk = &mut buf[offset..offset + size];
+        core.read(at, chunk)?;
+        if let Some(end) = chunk.iter().position(|&x| x == 0) {
+            return Ok(Some(offset + end));
+        }
+        offset += size;
+    }
+    Ok(None)
 }
 
 /// Decodes a semihosting syscall without running the requested action.
@@ -1129,5 +1161,74 @@ mod console_string_tests {
         let mut memory = memory(&text, text.len(), 2 * BLOCK, b'x');
         assert_eq!(string_at(BASE).read_bytes(&mut memory).unwrap(), text);
         assert_eq!(string_at(BASE).read(&mut memory).unwrap(), "\u{B0}\u{FFFD}");
+    }
+
+    #[test]
+    fn a_string_ending_near_the_end_of_readable_memory_is_read_in_full() {
+        let readable = 64;
+        let text = vec![b'a'; readable - 4];
+        let mut memory = memory(&text, text.len(), readable, 0);
+        let bytes = string_at(BASE).read_bytes(&mut memory).unwrap();
+        assert_eq!(bytes, text);
+        assert_eq!(
+            memory.reads[0],
+            (BASE, BLOCK),
+            "the block read is tried first"
+        );
+        assert!(
+            memory.reads[1..].iter().all(|&(_, len)| len <= 4),
+            "then small reads only: {:x?}",
+            memory.reads
+        );
+    }
+
+    #[test]
+    fn an_unreadable_byte_before_the_zero_fails_with_the_error_of_its_small_read() {
+        let readable = 64;
+        let mut memory = EdgedMemory::new(vec![b'a'; readable]);
+        let error = string_at(BASE).read_bytes(&mut memory).unwrap_err();
+        let end = memory.end();
+        assert_eq!(*memory.reads.last().unwrap(), (end, 4));
+        assert_eq!(
+            error.to_string(),
+            Error::Other(format!("unreadable at {end:#x}")).to_string()
+        );
+    }
+
+    #[test]
+    fn a_readable_string_longer_than_a_block_is_read_in_blocks() {
+        let zero = 2 * BLOCK + 44;
+        let text = vec![b'b'; zero];
+        let mut memory = memory(&text, zero, 4 * BLOCK, b'c');
+        assert_eq!(string_at(BASE).read_bytes(&mut memory).unwrap(), text);
+        let blocks: Vec<_> = (0..3).map(|n| (BASE + (n * BLOCK) as u64, BLOCK)).collect();
+        assert_eq!(memory.reads, blocks);
+    }
+
+    #[test]
+    fn an_unaligned_string_is_read_in_bytes_to_the_word_boundary_then_in_words() {
+        let readable = 64;
+        let start = BASE + 1;
+        let mut bytes = vec![b'd'; readable];
+        bytes[20] = 0;
+        let mut memory = EdgedMemory::new(bytes);
+        assert_eq!(
+            string_at(start).read_bytes(&mut memory).unwrap(),
+            vec![b'd'; 19]
+        );
+        let small = &memory.reads[1..];
+        assert_eq!(
+            &small[..4],
+            &[(BASE + 1, 1), (BASE + 2, 1), (BASE + 3, 1), (BASE + 4, 4)],
+            "{:x?}",
+            memory.reads
+        );
+        assert!(
+            small[3..]
+                .windows(2)
+                .all(|w| w[1].0 == w[0].0 + 4 && w[1].1 == 4),
+            "{:x?}",
+            memory.reads
+        );
     }
 }
