@@ -269,6 +269,11 @@ impl WriteConsoleRequest {
     pub fn read(&self, core: &mut Core<'_>) -> Result<String, Error> {
         self.0.read(core)
     }
+
+    /// Reads the raw bytes of the string from the target, without a UTF-8 conversion
+    pub fn read_bytes(&self, core: &mut Core<'_>) -> Result<Vec<u8>, Error> {
+        self.0.read_bytes(core)
+    }
 }
 
 /// A request to write to a file on the host
@@ -1028,5 +1033,101 @@ mod tests {
         };
 
         assert!(buffer.read(&mut memory).is_err());
+    }
+}
+
+// Console string reads on a memory whose readable part ends
+#[cfg(test)]
+mod console_string_tests {
+    use super::*;
+
+    const BASE: u64 = 0x2000_0000;
+    const BLOCK: usize = 128;
+
+    /// Readable bytes at `BASE`; a read that runs past them fails. Each read is recorded.
+    struct EdgedMemory {
+        bytes: Vec<u8>,
+        reads: Vec<(u64, usize)>,
+    }
+
+    impl EdgedMemory {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self {
+                bytes,
+                reads: Vec::new(),
+            }
+        }
+
+        fn end(&self) -> u64 {
+            BASE + self.bytes.len() as u64
+        }
+    }
+
+    impl MemoryInterface for EdgedMemory {
+        fn read(&mut self, address: u64, data: &mut [u8]) -> Result<(), Error> {
+            self.reads.push((address, data.len()));
+            if address < BASE || address + data.len() as u64 > self.end() {
+                return Err(Error::Other(format!("unreadable at {address:#x}")));
+            }
+            let at = (address - BASE) as usize;
+            data.copy_from_slice(&self.bytes[at..at + data.len()]);
+            Ok(())
+        }
+        fn supports_native_64bit_access(&mut self) -> bool {
+            false
+        }
+        fn read_64(&mut self, _: u64, _: &mut [u64]) -> Result<(), Error> {
+            unimplemented!("reads go through read")
+        }
+        fn read_32(&mut self, _: u64, _: &mut [u32]) -> Result<(), Error> {
+            unimplemented!("reads go through read")
+        }
+        fn read_16(&mut self, _: u64, _: &mut [u16]) -> Result<(), Error> {
+            unimplemented!("reads go through read")
+        }
+        fn read_8(&mut self, _: u64, _: &mut [u8]) -> Result<(), Error> {
+            unimplemented!("reads go through read")
+        }
+        fn write_64(&mut self, _: u64, _: &[u64]) -> Result<(), Error> {
+            unimplemented!("a string read writes nothing")
+        }
+        fn write_32(&mut self, _: u64, _: &[u32]) -> Result<(), Error> {
+            unimplemented!("a string read writes nothing")
+        }
+        fn write_16(&mut self, _: u64, _: &[u16]) -> Result<(), Error> {
+            unimplemented!("a string read writes nothing")
+        }
+        fn write_8(&mut self, _: u64, _: &[u8]) -> Result<(), Error> {
+            unimplemented!("a string read writes nothing")
+        }
+        fn supports_8bit_transfers(&self) -> Result<bool, Error> {
+            Ok(true)
+        }
+        fn flush(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn string_at(address: u64) -> ZeroTerminatedString {
+        ZeroTerminatedString {
+            address: address as u32,
+            length: None,
+        }
+    }
+
+    // Text bytes, a zero at `zero`, then `fill` up to `len`
+    fn memory(text: &[u8], zero: usize, len: usize, fill: u8) -> EdgedMemory {
+        let mut bytes = vec![fill; len];
+        bytes[..text.len()].copy_from_slice(text);
+        bytes[zero] = 0;
+        EdgedMemory::new(bytes)
+    }
+
+    #[test]
+    fn console_bytes_come_back_raw_and_read_still_converts() {
+        let text = [0xC2, 0xB0, 0xFF];
+        let mut memory = memory(&text, text.len(), 2 * BLOCK, b'x');
+        assert_eq!(string_at(BASE).read_bytes(&mut memory).unwrap(), text);
+        assert_eq!(string_at(BASE).read(&mut memory).unwrap(), "\u{B0}\u{FFFD}");
     }
 }
