@@ -914,6 +914,11 @@ mod builtin {
 
             let extracted_data = extract_from_elf(&elf_buffer, &self.0)?;
 
+            flash_loader.written_skipped_sections = extracted_data
+                .iter()
+                .flat_map(|data| data.written_skipped.iter().cloned())
+                .collect();
+
             if extracted_data.is_empty() {
                 tracing::warn!("No loadable segments were found in the ELF file.");
                 return Err(FileDownloadError::NoLoadableSegments);
@@ -995,6 +1000,7 @@ mod builtin {
             })?;
 
             let mut elf_section = Vec::new();
+            let mut skipped = Vec::new();
 
             if !segment_data.is_empty() && segment.p_type(endian) == PT_LOAD {
                 tracing::info!(
@@ -1018,6 +1024,7 @@ mod builtin {
                         let name = section.name()?;
                         if options.skip_sections.iter().any(|skip| skip == name) {
                             tracing::info!("Skipping section: {:?}", name);
+                            skipped.push(name.to_owned());
                             continue;
                         }
                         tracing::info!("Matching section: {:?}", name);
@@ -1042,11 +1049,19 @@ mod builtin {
                 if elf_section.is_empty() {
                     tracing::info!("Not adding segment, no matching sections found.");
                 } else {
+                    if !skipped.is_empty() {
+                        tracing::warn!(
+                            "Skipped sections {:?} share a segment with {:?}, so they are written too",
+                            skipped,
+                            elf_section
+                        );
+                    }
                     let section_data =
                         &elf_data[segment_offset as usize..][..segment_filesize as usize];
 
                     extracted_data.push(ExtractedFlashData {
                         section_names: elf_section,
+                        written_skipped: skipped,
                         address: p_paddr as u32,
                         data: section_data,
                     });
@@ -1060,6 +1075,8 @@ mod builtin {
     /// Flash data which was extracted from an ELF file.
     pub(super) struct ExtractedFlashData<'data> {
         pub(super) section_names: Vec<String>,
+        /// The sections `skip_sections` named that are written with this segment.
+        pub(super) written_skipped: Vec<String>,
         pub(super) address: u32,
         pub(super) data: &'data [u8],
     }
@@ -1189,6 +1206,9 @@ pub struct FlashLoader {
     vector_table_addr: Option<u64>,
 
     read_flasher_rtt: bool,
+
+    /// The skipped ELF sections the last image load still added.
+    written_skipped_sections: Vec<String>,
 }
 
 impl FlashLoader {
@@ -1200,7 +1220,16 @@ impl FlashLoader {
             source,
             vector_table_addr: None,
             read_flasher_rtt: false,
+            written_skipped_sections: Vec::new(),
         }
+    }
+
+    /// The ELF sections that `skip_sections` named but that the last image load still
+    /// added, because each shares a load segment with a section it did not name. A load
+    /// segment is written whole. Filled for an image loaded through `ElfLoader`, and empty
+    /// for other formats.
+    pub fn written_skipped_sections(&self) -> &[String] {
+        &self.written_skipped_sections
     }
 
     /// Retrieve the internal flash builder instance which also contains the raw memory regions to
@@ -1292,6 +1321,7 @@ impl FlashLoader {
         format: impl ImageLoader,
         image_instruction_set: Option<InstructionSet>,
     ) -> Result<(), FileDownloadError> {
+        self.written_skipped_sections.clear();
         let session = &mut *context.session;
         if let Some(instr_set) = image_instruction_set {
             let mut target_archs = Vec::with_capacity(session.list_cores().len());
@@ -1931,6 +1961,258 @@ impl FlashLoader {
             .data
             .iter()
             .map(|(address, data)| (*address, data.as_slice()))
+    }
+}
+
+// The ELF segments and sections a load reports, on small ELF files built here
+#[cfg(all(test, feature = "builtin-targets", feature = "builtin-formats"))]
+mod image_segment_tests {
+    use super::{BinLoader, ElfLoader, FlashLoader, HexLoader, ImageContext};
+    use crate::config::Registry;
+    use crate::flashing::{BinOptions, ElfOptions};
+    use crate::probe::Probe;
+    use crate::probe::fake_probe::FakeProbe;
+    use crate::{Permissions, Session};
+    use std::io::Cursor;
+
+    const CHIP: &str = "nrf51822_xxAC";
+    const EHDR: usize = 52;
+    const PHDR: usize = 32;
+    const SHDR: usize = 40;
+    const PT_LOAD: u32 = 1;
+    const SHT_PROGBITS: u32 = 1;
+    const SHT_STRTAB: u32 = 3;
+    const SHF_ALLOC_EXEC: u32 = 6;
+    // Load segment n is placed at SEGMENT_BASE * (n + 1)
+    const SEGMENT_BASE: u32 = 0x100;
+
+    // A section: name, bytes, and the load segment that holds it (None: no segment)
+    type Section<'a> = (&'a str, &'a [u8], Option<usize>);
+
+    fn put(out: &mut Vec<u8>, words: &[u32]) {
+        for word in words {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    // Little-endian ELF32 for Arm; the sections of one segment must be listed together
+    fn elf(sections: &[Section<'_>]) -> Vec<u8> {
+        let segments = sections
+            .iter()
+            .filter_map(|s| s.2)
+            .max()
+            .map_or(0, |n| n + 1);
+        let mut data = Vec::new();
+        let mut offsets = Vec::new();
+        let start = EHDR + PHDR * segments;
+        for (_, bytes, _) in sections {
+            offsets.push((start + data.len()) as u32);
+            data.extend_from_slice(bytes);
+        }
+        let mut names = vec![0u8];
+        let mut name_at = Vec::new();
+        for (name, _, _) in sections.iter().chain([(".shstrtab", &[][..], None)].iter()) {
+            name_at.push(names.len() as u32);
+            names.extend_from_slice(name.as_bytes());
+            names.push(0);
+        }
+        let names_offset = (start + data.len()) as u32;
+        let mut shoff = start + data.len() + names.len();
+        shoff += (4 - shoff % 4) % 4;
+        let shnum = sections.len() + 2;
+
+        let mut out = vec![0x7f, b'E', b'L', b'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        out.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        out.extend_from_slice(&40u16.to_le_bytes()); // EM_ARM
+        put(&mut out, &[1, 0, EHDR as u32, shoff as u32, 0x0500_0000]);
+        for half in [EHDR, PHDR, segments, SHDR, shnum, shnum - 1] {
+            out.extend_from_slice(&(half as u16).to_le_bytes());
+        }
+        for segment in 0..segments {
+            let held: Vec<usize> = (0..sections.len())
+                .filter(|&i| sections[i].2 == Some(segment))
+                .collect();
+            let first = offsets[held[0]];
+            let last = held[held.len() - 1];
+            let size = offsets[last] + sections[last].1.len() as u32 - first;
+            let address = SEGMENT_BASE * (segment as u32 + 1);
+            put(
+                &mut out,
+                &[PT_LOAD, first, address, address, size, size, 5, 4],
+            );
+        }
+        out.extend_from_slice(&data);
+        out.extend_from_slice(&names);
+        out.resize(shoff, 0);
+        out.extend_from_slice(&[0; SHDR]);
+        for (i, (_, bytes, segment)) in sections.iter().enumerate() {
+            let address = segment.map_or(0, |n| SEGMENT_BASE * (n as u32 + 1));
+            let len = bytes.len() as u32;
+            put(
+                &mut out,
+                &[
+                    name_at[i],
+                    SHT_PROGBITS,
+                    SHF_ALLOC_EXEC,
+                    address,
+                    offsets[i],
+                    len,
+                    0,
+                    0,
+                    1,
+                    0,
+                ],
+            );
+        }
+        let names_len = names.len() as u32;
+        put(
+            &mut out,
+            &[
+                name_at[sections.len()],
+                SHT_STRTAB,
+                0,
+                0,
+                names_offset,
+                names_len,
+                0,
+                0,
+                1,
+                0,
+            ],
+        );
+        out
+    }
+
+    fn session() -> Session {
+        let (probe, _) = FakeProbe::with_mocked_core_observable();
+        Probe::from_specific_probe(Box::new(probe))
+            .attach(CHIP, Permissions::default())
+            .expect("attach fake probe")
+    }
+
+    fn load_elf(loader: &mut FlashLoader, session: &mut Session, file: &[u8], skip: &[&str]) {
+        let registry = Registry::from_builtin_families();
+        let mut context = ImageContext::new(session, &registry);
+        let options = ElfOptions {
+            skip_sections: skip.iter().map(|s| s.to_string()).collect(),
+        };
+        loader
+            .load_image(
+                &mut context,
+                &mut Cursor::new(file),
+                ElfLoader(options),
+                None,
+            )
+            .expect("load the ELF");
+    }
+
+    // The bytes the loader holds at address..address + len, or None if it holds none there
+    fn held(loader: &FlashLoader, address: u32, len: usize) -> Option<Vec<u8>> {
+        let range = u64::from(address)..u64::from(address) + len as u64;
+        if !loader.flash_builder().has_data_in_range(&range) {
+            return None;
+        }
+        loader.flash_builder().data.get(&range.start).cloned()
+    }
+
+    const A: &[u8] = &[0xA1, 0xA2, 0xA3, 0xA4];
+    const B: &[u8] = &[0xB1, 0xB2, 0xB3, 0xB4];
+    const C: &[u8] = &[0xC1, 0xC2, 0xC3, 0xC4];
+
+    #[test]
+    fn a_skipped_section_sharing_a_segment_is_listed_and_the_segment_still_written() {
+        let file = elf(&[(".a", A, Some(0)), (".b", B, Some(0))]);
+        let mut session = session();
+        let mut skipped = session.target().flash_loader();
+        load_elf(&mut skipped, &mut session, &file, &[".b"]);
+        assert_eq!(skipped.written_skipped_sections(), [".b"]);
+        let mut plain = session.target().flash_loader();
+        load_elf(&mut plain, &mut session, &file, &[]);
+        assert!(plain.written_skipped_sections().is_empty());
+        let written = held(&skipped, SEGMENT_BASE, 8);
+        assert_eq!(
+            written,
+            Some([A, B].concat()),
+            "the whole segment is written"
+        );
+        assert_eq!(
+            written,
+            held(&plain, SEGMENT_BASE, 8),
+            "the same bytes as with no skip"
+        );
+    }
+
+    #[test]
+    fn a_segment_whose_sections_were_all_skipped_adds_no_data_and_is_not_listed() {
+        let file = elf(&[(".a", A, Some(0)), (".b", B, Some(1))]);
+        let mut session = session();
+        let mut loader = session.target().flash_loader();
+        load_elf(&mut loader, &mut session, &file, &[".b"]);
+        assert!(loader.written_skipped_sections().is_empty());
+        assert_eq!(held(&loader, SEGMENT_BASE * 2, 4), None);
+        assert!(held(&loader, SEGMENT_BASE, 4).is_some());
+    }
+
+    #[test]
+    fn a_section_in_no_load_segment_is_in_no_list() {
+        let file = elf(&[(".a", A, Some(0)), (".c", C, None)]);
+        let mut session = session();
+        let mut loader = session.target().flash_loader();
+        load_elf(&mut loader, &mut session, &file, &[".c"]);
+        assert!(loader.written_skipped_sections().is_empty());
+    }
+
+    #[test]
+    fn a_later_bin_or_hex_load_lists_no_written_skipped_section() {
+        let file = elf(&[(".a", A, Some(0)), (".b", B, Some(0))]);
+        let hex = ":0400000001020304F2\n:00000001FF\n";
+        let mut session = session();
+        let registry = Registry::from_builtin_families();
+        for later in ["bin", "hex"] {
+            let mut loader = session.target().flash_loader();
+            load_elf(&mut loader, &mut session, &file, &[".b"]);
+            assert_eq!(loader.written_skipped_sections(), [".b"]);
+            let mut context = ImageContext::new(&mut session, &registry);
+            match later {
+                "bin" => loader.load_image(
+                    &mut context,
+                    &mut Cursor::new(&[1u8, 2, 3, 4][..]),
+                    BinLoader(BinOptions {
+                        base_address: Some(0x1000),
+                        skip: 0,
+                    }),
+                    None,
+                ),
+                _ => loader.load_image(
+                    &mut context,
+                    &mut Cursor::new(hex.as_bytes()),
+                    HexLoader,
+                    None,
+                ),
+            }
+            .expect("load the later image");
+            assert!(
+                loader.written_skipped_sections().is_empty(),
+                "after a {later} load"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bin_or_hex_load_alone_lists_no_written_skipped_section() {
+        let mut session = session();
+        let registry = Registry::from_builtin_families();
+        let mut loader = session.target().flash_loader();
+        let mut context = ImageContext::new(&mut session, &registry);
+        loader
+            .load_image(
+                &mut context,
+                &mut Cursor::new(":0400000001020304F2\n:00000001FF\n".as_bytes()),
+                HexLoader,
+                None,
+            )
+            .expect("load hex");
+        assert!(loader.written_skipped_sections().is_empty());
     }
 }
 
