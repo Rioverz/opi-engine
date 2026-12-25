@@ -1088,7 +1088,7 @@ variants:
     cores:
     - main
   flash_algorithms:
-  - stm32g47x-8x_256
+  - stm32g47x-8x_512
   - stm32g4xx_db_opt
   - mt25ql512abb_stm32g474e-eval
 - name: STM32G471CE
@@ -1191,7 +1191,7 @@ variants:
     cores:
     - main
   flash_algorithms:
-  - stm32g47x-8x_256
+  - stm32g47x-8x_512
   - stm32g4xx_db_opt
   - mt25ql512abb_stm32g474e-eval
 - name: STM32G471ME
@@ -1294,7 +1294,7 @@ variants:
     cores:
     - main
   flash_algorithms:
-  - stm32g47x-8x_256
+  - stm32g47x-8x_512
   - stm32g4xx_db_opt
   - mt25ql512abb_stm32g474e-eval
 - name: STM32G471QE
@@ -1396,7 +1396,7 @@ variants:
     cores:
     - main
   flash_algorithms:
-  - stm32g47x-8x_256
+  - stm32g47x-8x_512
   - stm32g4xx_db_opt
   - mt25ql512abb_stm32g474e-eval
 - name: STM32G471RE
@@ -1500,7 +1500,7 @@ variants:
     cores:
     - main
   flash_algorithms:
-  - stm32g47x-8x_256
+  - stm32g47x-8x_512
   - stm32g4xx_db_opt
   - mt25ql512abb_stm32g474e-eval
 - name: STM32G471VE
@@ -1657,7 +1657,7 @@ variants:
     cores:
     - main
   flash_algorithms:
-  - stm32g47x-8x_256
+  - stm32g47x-8x_512
   - stm32g4xx_db_opt
   - mt25ql512abb_stm32g474e-eval
 - name: STM32G473CE
@@ -1811,7 +1811,7 @@ variants:
     cores:
     - main
   flash_algorithms:
-  - stm32g47x-8x_256
+  - stm32g47x-8x_512
   - stm32g4xx_db_opt
   - mt25ql512abb_stm32g474e-eval
 - name: STM32G473ME
@@ -1965,7 +1965,7 @@ variants:
     cores:
     - main
   flash_algorithms:
-  - stm32g47x-8x_256
+  - stm32g47x-8x_512
   - stm32g4xx_db_opt
   - mt25ql512abb_stm32g474e-eval
 - name: STM32G473PE
@@ -2120,7 +2120,7 @@ variants:
     cores:
     - main
   flash_algorithms:
-  - stm32g47x-8x_256
+  - stm32g47x-8x_512
   - stm32g4xx_db_opt
   - mt25ql512abb_stm32g474e-eval
 - name: STM32G473QE
@@ -2273,7 +2273,7 @@ variants:
     cores:
     - main
   flash_algorithms:
-  - stm32g47x-8x_256
+  - stm32g47x-8x_512
   - stm32g4xx_db_opt
   - mt25ql512abb_stm32g474e-eval
 - name: STM32G473RE
@@ -2430,7 +2430,7 @@ variants:
     cores:
     - main
   flash_algorithms:
-  - stm32g47x-8x_256
+  - stm32g47x-8x_512
   - stm32g4xx_db_opt
   - mt25ql512abb_stm32g474e-eval
 - name: STM32G473VE
@@ -2587,7 +2587,7 @@ variants:
     cores:
     - main
   flash_algorithms:
-  - stm32g47x-8x_256
+  - stm32g47x-8x_512
   - stm32g4xx_db_opt
   - mt25ql512abb_stm32g474e-eval
 - name: STM32G474CE
@@ -2741,7 +2741,7 @@ variants:
     cores:
     - main
   flash_algorithms:
-  - stm32g47x-8x_256
+  - stm32g47x-8x_512
   - stm32g4xx_db_opt
   - mt25ql512abb_stm32g474e-eval
 - name: STM32G474ME
@@ -2895,7 +2895,7 @@ variants:
     cores:
     - main
   flash_algorithms:
-  - stm32g47x-8x_256
+  - stm32g47x-8x_512
   - stm32g4xx_db_opt
   - mt25ql512abb_stm32g474e-eval
 - name: STM32G474PE
@@ -3048,7 +3048,7 @@ variants:
     cores:
     - main
   flash_algorithms:
-  - stm32g47x-8x_256
+  - stm32g47x-8x_512
   - stm32g4xx_db_opt
   - mt25ql512abb_stm32g474e-eval
 - name: STM32G474QE
@@ -3201,7 +3201,7 @@ variants:
     cores:
     - main
   flash_algorithms:
-  - stm32g47x-8x_256
+  - stm32g47x-8x_512
   - stm32g4xx_db_opt
   - mt25ql512abb_stm32g474e-eval
 - name: STM32G474RE
@@ -3358,7 +3358,7 @@ variants:
     cores:
     - main
   flash_algorithms:
-  - stm32g47x-8x_256
+  - stm32g47x-8x_512
   - stm32g4xx_db_opt
   - mt25ql512abb_stm32g474e-eval
 - name: STM32G474VE
