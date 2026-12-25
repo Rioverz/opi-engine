@@ -1,0 +1,1 @@
+Fixed a chip erase download whose image spans more than one flash algorithm, where the flash of the later algorithms was programmed without an erase: each later algorithm now erases the sectors it writes.
