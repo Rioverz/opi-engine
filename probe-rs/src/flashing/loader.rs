@@ -344,6 +344,9 @@ trait DownloadMethod {
     /// Ends the progress bar of a verify that does not run.
     fn skip_verify(&mut self, progress: &mut FlashProgress<'_>);
 
+    /// Sets whether a chip erase covers the flash of this method, so it erases no sectors.
+    fn set_chip_erased(&mut self, chip_erased: bool);
+
     /// Runs all steps of the download.
     ///
     /// If `chip_erase_pending` is `true`, a flash method runs the chip erase before its own steps.
@@ -367,6 +370,8 @@ struct FlashDownload {
     flasher: Box<dyn FlasherOps>,
     /// The progress bars of the download, with their sizes before the compare.
     bars: Vec<(ProgressOperation, u64)>,
+    /// A chip erase covers the flash of this method, so it erases no sectors.
+    chip_erased: bool,
 }
 
 impl FlashDownload {
@@ -374,6 +379,7 @@ impl FlashDownload {
         Self {
             flasher,
             bars: Vec::new(),
+            chip_erased: false,
         }
     }
 
@@ -395,7 +401,7 @@ impl FlashDownload {
         if options.keep_unwritten_bytes && fill_size > 0 {
             bars.push((ProgressOperation::Fill, fill_size));
         }
-        if !options.do_chip_erase && !options.skip_erase {
+        if !self.chip_erased && !options.skip_erase {
             bars.push((ProgressOperation::Erase, erase_size));
         }
         bars.push((ProgressOperation::Program, program_size));
@@ -498,6 +504,10 @@ impl DownloadMethod for FlashDownload {
         progress.failed(ProgressOperation::Verify);
     }
 
+    fn set_chip_erased(&mut self, chip_erased: bool) {
+        self.chip_erased = chip_erased;
+    }
+
     fn download(
         &mut self,
         session: &mut Session,
@@ -529,6 +539,12 @@ impl DownloadMethod for FlashDownload {
             flasher.run_erase_all(session, &mut options.progress)?;
             *chip_erase_pending = false;
         }
+        if options.do_chip_erase && !self.chip_erased && !options.skip_erase {
+            tracing::info!(
+                "{}: the chip erase ran in an earlier algorithm, erasing the sectors this one writes",
+                flasher.algorithm_name()
+            );
+        }
 
         let mut do_use_double_buffering = flasher.double_buffering_supported();
         if do_use_double_buffering && options.disable_double_buffering {
@@ -550,7 +566,7 @@ impl DownloadMethod for FlashDownload {
             &mut options.progress,
             fill,
             do_use_double_buffering,
-            options.skip_erase || options.do_chip_erase,
+            options.skip_erase || self.chip_erased,
             options.verify,
         )
     }
@@ -607,6 +623,8 @@ impl DownloadMethod for RamDownload<'_> {
     fn add_verify_progress_bar(&mut self, _progress: &mut FlashProgress<'_>) {}
 
     fn skip_verify(&mut self, _progress: &mut FlashProgress<'_>) {}
+
+    fn set_chip_erased(&mut self, _chip_erased: bool) {}
 
     fn download(
         &mut self,
@@ -1303,7 +1321,7 @@ impl FlashLoader {
         progress: &mut FlashProgress<'_>,
         preserve_prepared_target_clock: bool,
     ) -> Result<(), FlashError> {
-        let mut plan =
+        let (mut plan, _) =
             self.prepare_plan(session, false, &[], false, preserve_prepared_target_clock)?;
 
         for method in plan.iter_mut() {
@@ -1333,7 +1351,7 @@ impl FlashLoader {
         mut options: DownloadOptions,
     ) -> Result<(), FlashError> {
         tracing::debug!("Committing FlashLoader!");
-        let mut plan = self.prepare_plan(
+        let (mut plan, host_plan) = self.prepare_plan(
             session,
             options.keep_unwritten_bytes,
             &options.preferred_algos,
@@ -1368,7 +1386,8 @@ impl FlashLoader {
             }
         }
 
-        Self::initialize(&mut plan, session, &mut options);
+        let one_erase = host_plan || session.has_sequence_erase_all();
+        Self::initialize(&mut plan, session, &mut options, one_erase);
 
         if !options.preverify {
             tracing::debug!("No preverify: no compare, flashing all sectors");
@@ -1537,6 +1556,8 @@ impl FlashLoader {
         Ok(())
     }
 
+    /// Returns the methods of the download, and `true` for a host-sequence
+    /// plan, whose flashers share one sequence and so one chip erase.
     fn prepare_plan(
         &self,
         session: &mut Session,
@@ -1544,7 +1565,7 @@ impl FlashLoader {
         opt_preferred_algos: &[String],
         chip_erase: bool,
         preserve_prepared_target_clock: bool,
-    ) -> Result<Vec<Box<dyn DownloadMethod + '_>>, FlashError> {
+    ) -> Result<(Vec<Box<dyn DownloadMethod + '_>>, bool), FlashError> {
         tracing::debug!("Contents of builder:");
         for (&address, data) in &self.builder.data {
             tracing::debug!(
@@ -1592,10 +1613,9 @@ impl FlashLoader {
         // Iterate all NvmRegions and group them by flash algorithm.
         // This avoids loading the same algorithm twice if it's used for two regions.
         //
-        // This also ensures correct operation when chip erase is used. We assume doing a chip erase
-        // using a given algorithm erases all regions controlled by it. Therefore, we must do
-        // chip erase once per algorithm, not once per region. Otherwise subsequent chip erases will
-        // erase previous regions' flashed contents.
+        // This also ensures correct operation when chip erase is used. Only the first algorithm runs
+        // a chip erase, which we assume erases all regions controlled by it. Each later algorithm
+        // erases only the sectors it writes.
         tracing::debug!("Regions:");
         for region in self
             .memory_map
@@ -1668,13 +1688,19 @@ impl FlashLoader {
         // Commit RAM last, because NVM flashing overwrites RAM.
         plan.push(Box::new(RamDownload { loader: self }));
 
-        Ok(plan)
+        Ok((plan, flash_sequence.is_some()))
     }
 
+    /// Decides the chip erase and adds the progress bars.
+    ///
+    /// With a chip erase, the first flash method runs it. A later method
+    /// erases the sectors it writes, unless `one_erase` says that one erase
+    /// covers the whole chip.
     fn initialize(
         plan: &mut [Box<dyn DownloadMethod + '_>],
         session: &Session,
         options: &mut DownloadOptions,
+        one_erase: bool,
     ) {
         // A method that can only erase the whole chip erases it once, for the whole download.
         if !options.do_chip_erase
@@ -1701,6 +1727,11 @@ impl FlashLoader {
             options
                 .progress
                 .add_progress_bar(ProgressOperation::Erase, None);
+        }
+
+        // The first method runs the chip erase, as flash comes before RAM
+        for (index, method) in plan.iter_mut().enumerate() {
+            method.set_chip_erased(options.do_chip_erase && (index == 0 || one_erase));
         }
 
         let phases = plan

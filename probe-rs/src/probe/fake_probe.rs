@@ -22,11 +22,20 @@ use crate::{
 
 #[cfg(any(test, feature = "test"))]
 use crate::architecture::arm::armv7m::Aircr;
+#[cfg(any(test, feature = "test"))]
+use crate::architecture::arm::core::{
+    Dfsr,
+    cortex_m::{Dcrdr, Dcrsr, Demcr},
+};
 use object::{
     Object, ObjectSection,
     elf::PT_LOAD,
     read::elf::{ElfFile, FileHeader, ProgramHeader},
 };
+#[cfg(any(test, feature = "test"))]
+use std::collections::HashMap;
+#[cfg(any(test, feature = "test"))]
+use std::sync::Mutex;
 #[cfg(any(test, feature = "test"))]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{
@@ -127,6 +136,10 @@ struct MockCore {
     #[cfg(any(test, feature = "test"))]
     failing_reads: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
 
+    /// RAM, core registers and routine runs; `None` keeps the plain mock.
+    #[cfg(any(test, feature = "test"))]
+    routines: Option<RoutineCore>,
+
     program_binary: Option<Vec<u8>>,
     loadable_segments: Vec<LoadableSegment>,
     endianness: Endianness,
@@ -151,6 +164,102 @@ pub struct MockCoreHandles {
     pub failing_reads: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
 }
 
+/// One run of the mocked core that can run routines: where it started, and the
+/// byte of RAM at that address when it started.
+#[cfg(any(test, feature = "test"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutineRun {
+    /// The PC the run started at, Thumb bit cleared.
+    pub pc: u64,
+    /// The RAM byte at `pc` when the run started.
+    pub byte: u8,
+}
+
+/// The runs of a mocked core made by
+/// [`FakeProbe::with_mocked_core_running_routines`], in order.
+#[cfg(any(test, feature = "test"))]
+pub type RoutineRuns = Arc<Mutex<Vec<RoutineRun>>>;
+
+// A core whose memory keeps what is written and whose runs end at once
+#[cfg(any(test, feature = "test"))]
+#[derive(Default)]
+struct RoutineCore {
+    ram: HashMap<u64, u8>,
+    registers: HashMap<u32, u32>,
+    // S_RESET_ST is read once after a reset
+    reset_seen: bool,
+    runs: RoutineRuns,
+    // A run that starts here returns 1, a failed routine
+    failing_pc: Option<u64>,
+    // A run that starts here ends at the reset handler, as after a reset
+    resetting_pc: Option<u64>,
+}
+
+#[cfg(any(test, feature = "test"))]
+impl RoutineCore {
+    const PC: u32 = 15;
+    const LR: u32 = 14;
+    const R0: u32 = 0;
+    const VTOR: u64 = 0xE000_ED08;
+    const RESET_VECTOR_OFFSET: u64 = 4;
+    const DCRSR_REGWNR: u32 = 1 << 16;
+    const DCRSR_REGSEL: u32 = 0x7f;
+    const DHCSR_S_RESET_ST: u32 = 1 << 25;
+
+    fn read_byte(&self, address: u64) -> Option<u8> {
+        self.ram.get(&address).copied()
+    }
+
+    // A word is kept only once all its bytes were written
+    fn read_word(&self, address: u64) -> Option<u32> {
+        let mut bytes = [0; 4];
+        for (offset, byte) in bytes.iter_mut().enumerate() {
+            *byte = self.read_byte(address + offset as u64)?;
+        }
+        Some(u32::from_le_bytes(bytes))
+    }
+
+    fn write_word(&mut self, address: u64, word: u32) {
+        for (offset, byte) in word.to_le_bytes().into_iter().enumerate() {
+            self.ram.insert(address + offset as u64, byte);
+        }
+    }
+
+    // DCRSR: move a core register to or from DCRDR
+    fn select_register(&mut self, dcrsr: u32) {
+        let register = dcrsr & Self::DCRSR_REGSEL;
+        if dcrsr & Self::DCRSR_REGWNR != 0 {
+            let value = self.read_word(Dcrdr::ADDRESS_OFFSET).unwrap_or(0);
+            self.registers.insert(register, value);
+        } else {
+            let value = self.registers.get(&register).copied().unwrap_or(0);
+            self.write_word(Dcrdr::ADDRESS_OFFSET, value);
+        }
+    }
+
+    // A routine returns 0 at once to its return address, so the core halts again
+    // A resetting routine halts at the reset handler of the vector table instead
+    fn run(&mut self) {
+        let pc = u64::from(self.registers.get(&Self::PC).copied().unwrap_or(0) & !1);
+        let byte = self.read_byte(pc).unwrap_or(0);
+        self.runs.lock().unwrap().push(RoutineRun { pc, byte });
+        let r0 = u32::from(self.failing_pc == Some(pc));
+        self.registers.insert(Self::R0, r0);
+        let end = if self.resetting_pc == Some(pc) {
+            let vtor = self.read_word(Self::VTOR).unwrap_or(0);
+            let vector = u64::from(vtor) + Self::RESET_VECTOR_OFFSET;
+            self.read_word(vector).unwrap_or(0)
+        } else {
+            self.registers.get(&Self::LR).copied().unwrap_or(0)
+        };
+        self.registers.insert(Self::PC, end & !1);
+    }
+
+    fn vector_catch(&self) -> bool {
+        Demcr(self.read_word(Demcr::ADDRESS_OFFSET).unwrap_or(0)).vc_corereset()
+    }
+}
+
 impl MockCore {
     pub fn new() -> Self {
         Self {
@@ -168,6 +277,8 @@ impl MockCore {
             writes: Arc::default(),
             #[cfg(any(test, feature = "test"))]
             failing_reads: Arc::default(),
+            #[cfg(any(test, feature = "test"))]
+            routines: None,
             program_binary: None,
             loadable_segments: Vec::new(),
             endianness: Endianness::Little,
@@ -199,6 +310,11 @@ impl MemoryInterface<ArmError> for &mut MockCore {
 
         for (offset, val) in data.iter_mut().enumerate() {
             let address = address + offset as u64;
+            #[cfg(any(test, feature = "test"))]
+            if let Some(byte) = self.routines.as_ref().and_then(|r| r.read_byte(address)) {
+                *val = byte;
+                continue;
+            }
             println!("Read {address:#010x} = 0");
 
             match self.program_binary {
@@ -265,8 +381,29 @@ impl MemoryInterface<ArmError> for &mut MockCore {
                     // be read.
                     dhcsr |= 1 << 16;
 
+                    #[cfg(any(test, feature = "test"))]
+                    if let Some(routines) = self.routines.as_mut()
+                        && std::mem::take(&mut routines.reset_seen)
+                    {
+                        dhcsr |= RoutineCore::DHCSR_S_RESET_ST;
+                    }
+
                     *val = dhcsr;
                     println!("Read  DHCSR: {address:#x} = {val:#x}");
+                }
+
+                #[cfg(any(test, feature = "test"))]
+                address
+                    if self
+                        .routines
+                        .as_ref()
+                        .is_some_and(|r| r.read_word(address).is_some()) =>
+                {
+                    *val = self
+                        .routines
+                        .as_ref()
+                        .and_then(|r| r.read_word(address))
+                        .unwrap_or_default();
                 }
 
                 address => {
@@ -312,7 +449,15 @@ impl MemoryInterface<ArmError> for &mut MockCore {
         todo!()
     }
 
-    fn write_8(&mut self, _address: u64, _data: &[u8]) -> Result<(), ArmError> {
+    fn write_8(&mut self, address: u64, data: &[u8]) -> Result<(), ArmError> {
+        #[cfg(any(test, feature = "test"))]
+        if let Some(routines) = self.routines.as_mut() {
+            for (offset, byte) in data.iter().enumerate() {
+                routines.ram.insert(address + offset as u64, *byte);
+            }
+            return Ok(());
+        }
+        let _ = (address, data);
         todo!()
     }
 
@@ -350,6 +495,15 @@ impl MemoryInterface<ArmError> for &mut MockCore {
                             tracing::debug!("MockCore: Single step requested, setting s_halt");
                             self.is_halted = true;
                         }
+
+                        #[cfg(any(test, feature = "test"))]
+                        if let Some(routines) = self.routines.as_mut()
+                            && !self.is_halted
+                            && self.dhcsr.c_debugen()
+                        {
+                            routines.run();
+                            self.is_halted = true;
+                        }
                     }
                 }
                 // Count the reset requests, so a test can tell whether the flash
@@ -362,8 +516,34 @@ impl MemoryInterface<ArmError> for &mut MockCore {
                     keyed.vectkey();
                     if keyed.0 == aircr.0 && (aircr.sysresetreq() || aircr.vectreset()) {
                         self.reset_requests.fetch_add(1, Ordering::Relaxed);
+                        if let Some(routines) = self.routines.as_mut() {
+                            routines.reset_seen = true;
+                            if routines.vector_catch() {
+                                self.is_halted = true;
+                            }
+                        }
                     }
                     println!("Write AIRCR = {word:#010x}");
+                }
+                #[cfg(any(test, feature = "test"))]
+                Dcrsr::ADDRESS_OFFSET if self.routines.is_some() => {
+                    if let Some(routines) = self.routines.as_mut() {
+                        routines.select_register(*word);
+                    }
+                }
+                // DFSR bits are cleared by writing one
+                #[cfg(any(test, feature = "test"))]
+                Dfsr::ADDRESS_OFFSET if self.routines.is_some() => {
+                    if let Some(routines) = self.routines.as_mut() {
+                        let held = routines.read_word(address).unwrap_or(0);
+                        routines.write_word(address, held & !*word);
+                    }
+                }
+                #[cfg(any(test, feature = "test"))]
+                address if self.routines.is_some() => {
+                    if let Some(routines) = self.routines.as_mut() {
+                        routines.write_word(address, *word);
+                    }
                 }
                 _ => println!("Write {address:#010x} = {word:#010x}"),
             }
@@ -480,6 +660,52 @@ impl FakeProbe {
             },
             handles,
         )
+    }
+
+    /// A fake probe whose mocked core keeps RAM and core registers, ends a
+    /// reset under vector catch halted, and halts again at once after each
+    /// run with `r0` = 0, so flash algorithm routines finish. Each run is
+    /// recorded in [`RoutineRuns`].
+    #[cfg(any(test, feature = "test"))]
+    pub fn with_mocked_core_running_routines() -> (Self, MockCoreHandles, RoutineRuns) {
+        let (mut probe, handles) = Self::with_mocked_core_observable();
+        let runs = RoutineRuns::default();
+        if let MockedAp::Core(core) = &mut probe.memory_ap {
+            core.routines = Some(RoutineCore {
+                runs: runs.clone(),
+                ..RoutineCore::default()
+            });
+        }
+        (probe, handles, runs)
+    }
+
+    /// Like [`FakeProbe::with_mocked_core_running_routines`], but a run that starts at
+    /// `pc` (Thumb bit cleared) returns 1, so that routine fails.
+    #[cfg(any(test, feature = "test"))]
+    pub fn with_mocked_core_failing_routine_at(pc: u64) -> (Self, MockCoreHandles, RoutineRuns) {
+        let (mut probe, handles, runs) = Self::with_mocked_core_running_routines();
+        if let MockedAp::Core(core) = &mut probe.memory_ap
+            && let Some(routines) = core.routines.as_mut()
+        {
+            routines.failing_pc = Some(pc);
+        }
+        (probe, handles, runs)
+    }
+
+    /// Like [`FakeProbe::with_mocked_core_running_routines`], but a run that starts at
+    /// `pc` (Thumb bit cleared) halts at the reset handler that the vector table at
+    /// VTOR names, as a routine during which the chip reset.
+    #[cfg(any(test, feature = "test"))]
+    pub fn with_mocked_core_resetting_in_routine_at(
+        pc: u64,
+    ) -> (Self, MockCoreHandles, RoutineRuns) {
+        let (mut probe, handles, runs) = Self::with_mocked_core_running_routines();
+        if let MockedAp::Core(core) = &mut probe.memory_ap
+            && let Some(routines) = core.routines.as_mut()
+        {
+            routines.resetting_pc = Some(pc);
+        }
+        (probe, handles, runs)
     }
 
     /// Fake probe with a mocked core
