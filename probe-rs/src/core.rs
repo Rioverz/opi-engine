@@ -189,6 +189,11 @@ pub(crate) trait CoreDriver: CoreInterface {
         Ok(())
     }
 
+    /// The addresses of the watchpoints that matched at the last halt.
+    fn matched_hw_watchpoints(&self) -> Vec<u64> {
+        vec![]
+    }
+
     /// Returns `true` if hardware breakpoints are enabled, `false` otherwise.
     fn hw_breakpoints_enabled(&self) -> bool;
 
@@ -596,6 +601,14 @@ impl<'probe> Core<'probe> {
     #[tracing::instrument(skip(self))]
     pub fn wipe_hw_watchpoints(&mut self) -> Result<(), Error> {
         self.inner.wipe_hw_watchpoints()
+    }
+
+    /// Returns the addresses of the watchpoints this session set whose unit matched at the
+    /// last halt the core read. Empty when the core runs, and on a halt with no watchpoint
+    /// match. With a breakpoint at the same time the halt reason stays a breakpoint, and
+    /// the matched watchpoints are listed here.
+    pub fn matched_hw_watchpoints(&self) -> Vec<u64> {
+        self.inner.matched_hw_watchpoints()
     }
 
     /// Returns the architecture of the core.

@@ -699,6 +699,10 @@ impl<'probe> Armv7m<'probe> {
     }
 
     fn set_core_status(&mut self, new_status: CoreStatus) {
+        // A match belongs to the halt it was read at
+        if !new_status.is_halted() {
+            self.state.watchpoints.forget_matched();
+        }
         super::update_core_status(&mut self.memory, &mut self.common.status, new_status);
     }
 
@@ -763,6 +767,14 @@ impl<'probe> Armv7m<'probe> {
 
         if let Some(dfsr) = dfsr {
             let mut reason = dfsr.halt_reason();
+            if reason != HaltReason::Unknown {
+                // Before the DFSR clear and any FUNCTION read
+                dwt_watchpoint::note_halt(
+                    &mut *self.memory,
+                    &mut self.state.watchpoints,
+                    dfsr.dwttrap(),
+                );
+            }
             reason = self.state.resolve_halt_reason(reason);
 
             // Clear bits from Dfsr register
@@ -1245,6 +1257,10 @@ impl CoreDriver for Armv7m<'_> {
         dwt_watchpoint::wipe(&mut *self.memory, &mut self.state.watchpoints)
     }
 
+    fn matched_hw_watchpoints(&self) -> Vec<u64> {
+        self.state.watchpoints.matched()
+    }
+
     fn hw_breakpoints_enabled(&self) -> bool {
         self.state.hw_breakpoints_enabled
     }
@@ -1377,6 +1393,19 @@ mod tests {
     fn expect_units(probe: &mut MockProbe, ctrl: u32) {
         expect_trcena_set(probe);
         probe.expected_read(DWT_CTRL, ctrl);
+    }
+
+    // One write watchpoint on ADDRESS, in unit 0
+    fn expect_one_watchpoint(probe: &mut MockProbe) {
+        expect_units(probe, FOUR_COMPARATORS);
+        probe.expected_read(function(0), 0);
+        expect_set(probe, 0, ADDRESS, WRITE);
+    }
+
+    // A halt read on a core not known to be halted: DHCSR, then DFSR
+    fn expect_halt_read(probe: &mut MockProbe, dfsr: u32) {
+        probe.expected_read(Dhcsr::get_mmio_address(), C_DEBUGEN | S_HALT);
+        probe.expected_read(Dfsr::get_mmio_address(), dfsr);
     }
 
     #[test]
@@ -1660,6 +1689,68 @@ mod tests {
         core.clear_all_hw_watchpoints().unwrap();
         // No rows left: nothing is read or written
         core.clear_all_hw_watchpoints().unwrap();
+    }
+
+    #[test]
+    fn a_step_that_hits_a_watchpoint_halts_for_the_watchpoint_with_its_address() {
+        let mut probe = MockProbe::new(0);
+        expect_one_watchpoint(&mut probe);
+        expect_halt_read(&mut probe, DFSR_HALTED | DFSR_DWTTRAP);
+        // FUNCTION is read before DFSR is cleared
+        probe.expected_read(function(0), MATCHED_ONLY | WRITE);
+        probe.expected_write(Dfsr::get_mmio_address(), Dfsr::clear_all().into());
+        let mut state = CortexMState::new();
+        let mut common = CommonCoreState::new(0);
+        let mut core = armv7m(probe, &mut state, &mut common);
+        core.set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
+            .unwrap();
+
+        assert_eq!(
+            core.status().unwrap(),
+            CoreStatus::Halted(HaltReason::Watchpoint)
+        );
+        assert_eq!(core.matched_hw_watchpoints(), vec![u64::from(ADDRESS)]);
+    }
+
+    #[test]
+    fn a_halt_with_no_dwt_trap_reads_no_watchpoint_unit() {
+        let mut probe = MockProbe::new(0);
+        expect_one_watchpoint(&mut probe);
+        expect_halt_read(&mut probe, DFSR_HALTED);
+        probe.expected_write(Dfsr::get_mmio_address(), Dfsr::clear_all().into());
+        let mut state = CortexMState::new();
+        let mut common = CommonCoreState::new(0);
+        let mut core = armv7m(probe, &mut state, &mut common);
+        core.set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
+            .unwrap();
+
+        assert_eq!(
+            core.status().unwrap(),
+            CoreStatus::Halted(HaltReason::Request)
+        );
+        assert!(core.matched_hw_watchpoints().is_empty());
+    }
+
+    #[test]
+    fn the_matched_watchpoints_are_forgotten_when_the_core_runs() {
+        let mut probe = MockProbe::new(0);
+        expect_one_watchpoint(&mut probe);
+        expect_halt_read(&mut probe, DFSR_DWTTRAP);
+        probe.expected_read(function(0), MATCHED_ONLY | WRITE);
+        probe.expected_write(Dfsr::get_mmio_address(), Dfsr::clear_all().into());
+        // Halted, so DHCSR and DFSR are read in one batch; S_HALT is clear
+        probe.expected_read(Dhcsr::get_mmio_address(), C_DEBUGEN);
+        probe.expected_read(Dfsr::get_mmio_address(), 0);
+        let mut state = CortexMState::new();
+        let mut common = CommonCoreState::new(0);
+        let mut core = armv7m(probe, &mut state, &mut common);
+        core.set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
+            .unwrap();
+        core.status().unwrap();
+        assert_eq!(core.matched_hw_watchpoints(), vec![u64::from(ADDRESS)]);
+
+        assert_eq!(core.status().unwrap(), CoreStatus::Running);
+        assert!(core.matched_hw_watchpoints().is_empty());
     }
 
     #[cfg(feature = "builtin-targets")]

@@ -1,0 +1,1 @@
+A halt from a watchpoint on Armv6-M and Armv7-M keeps the addresses of the watchpoints that matched, in the new `Core::matched_hw_watchpoints`. A watchpoint that halts the core together with a step, a halt request or a vector catch on Armv6-M, Armv7-M and Armv8-M now gives reason `Watchpoint` instead of `Multiple`.
