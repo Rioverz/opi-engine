@@ -6,7 +6,7 @@ use super::{
         SLEEPING_HALT_TIMEOUT, clear_dfsr_if_set, clear_step_before_reset, exit_halt,
         read_debug_status,
     },
-    dwt_watchpoint::{self, watchpoint_registers},
+    dwt_watchpoint,
     registers::cortex_m::*,
 };
 use crate::core::{CommonCoreState, CoreDriver};
@@ -943,33 +943,35 @@ impl CoreDriver for Armv6m<'_> {
     }
 
     fn available_watchpoint_units(&mut self) -> Result<u32, Error> {
-        dwt_watchpoint::enable_dwt(&mut *self.memory)?;
-        dwt_watchpoint::units(&mut *self.memory)
-    }
-
-    fn hw_watchpoints(&mut self) -> Result<Vec<Option<u64>>, Error> {
-        let units = self.available_watchpoint_units()?;
-        dwt_watchpoint::in_use(&mut *self.memory, units)
+        dwt_watchpoint::units(&mut *self.memory, &mut self.state.watchpoints)
     }
 
     fn set_hw_watchpoint(
         &mut self,
-        unit_index: usize,
         addr: u64,
+        len: u32,
         access: WatchpointAccess,
     ) -> Result<(), Error> {
-        let registers = watchpoint_registers(valid_32bit_address(addr)?, access)?;
-        dwt_watchpoint::enable_dwt(&mut *self.memory)?;
-        dwt_watchpoint::write(&mut *self.memory, unit_index, registers)
+        let address = valid_32bit_address(addr)?;
+        dwt_watchpoint::set(
+            &mut *self.memory,
+            &mut self.state.watchpoints,
+            address,
+            len,
+            access,
+        )
     }
 
-    fn clear_hw_watchpoint(&mut self, unit_index: usize) -> Result<(), Error> {
-        dwt_watchpoint::clear(&mut *self.memory, unit_index)
+    fn clear_hw_watchpoint(&mut self, addr: u64) -> Result<(), Error> {
+        dwt_watchpoint::clear(&mut *self.memory, &mut self.state.watchpoints, addr)
     }
 
     fn clear_all_hw_watchpoints(&mut self) -> Result<(), Error> {
-        let units = self.available_watchpoint_units()?;
-        dwt_watchpoint::clear_all(&mut *self.memory, units)
+        dwt_watchpoint::clear_all(&mut *self.memory, &mut self.state.watchpoints)
+    }
+
+    fn wipe_hw_watchpoints(&mut self) -> Result<(), Error> {
+        dwt_watchpoint::wipe(&mut *self.memory, &mut self.state.watchpoints)
     }
 
     fn hw_breakpoints_enabled(&self) -> bool {
@@ -1031,10 +1033,12 @@ mod tests {
     use crate::Core;
     #[cfg(feature = "builtin-targets")]
     use crate::architecture::arm::core::dwt_watchpoint::test_support::{
-        DWT_CTRL, TWO_COMPARATORS, builtin_target, function,
+        TWO_COMPARATORS, builtin_target,
     };
     use crate::architecture::arm::{
-        core::dwt_watchpoint::test_support::{ADDRESS, DEMCR, expect_set},
+        core::dwt_watchpoint::test_support::{
+            ADDRESS, DEMCR, DWT_CTRL, WORD, expect_set, function,
+        },
         core::mock::MockProbe,
         sequences::DefaultArmSequence,
     };
@@ -1087,51 +1091,61 @@ mod tests {
 
     #[cfg(feature = "builtin-targets")]
     #[test]
-    fn watchpoint_set_through_core_lists_then_sets_a_free_unit() {
+    fn watchpoint_set_through_core_takes_the_first_free_unit() {
         let mut probe = MockProbe::new(0);
         probe.expected_read(DEMCR, DWTENA);
         probe.expected_read(DWT_CTRL, TWO_COMPARATORS);
+        // Unit 0 reads free and is taken; unit 1 is not read
         probe.expected_read(function(0), 0);
-        probe.expected_read(function(1), 0);
-        probe.expected_read(DEMCR, DWTENA);
         expect_set(&mut probe, 0, ADDRESS, 0b0110);
         let mut state = CortexMState::new();
         let mut common = CommonCoreState::new(0);
         let target = builtin_target(TARGET);
         let mut core = Core::new(&target, armv6m(probe, &mut state, &mut common));
 
-        core.set_hw_watchpoint(ADDRESS.into(), WatchpointAccess::Write)
+        core.set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
             .unwrap();
     }
 
     #[cfg(feature = "builtin-targets")]
     #[test]
-    fn watchpoint_clear_all_through_core_sets_dwtena_and_disables_every_unit() {
+    fn watchpoint_clear_all_through_core_disables_only_its_own_units() {
         let mut probe = MockProbe::new(0);
         probe.expected_read(DEMCR, 0);
         probe.expected_write(DEMCR, DWTENA);
         probe.expected_read(DWT_CTRL, TWO_COMPARATORS);
-        probe.expected_write(function(0), 0);
+        // Unit 0 is someone else's, so unit 1 is taken
+        probe.expected_read(function(0), 0b0110);
+        probe.expected_read(function(1), 0);
+        expect_set(&mut probe, 1, ADDRESS, 0b0110);
+        // Only unit 1 is disabled
+        probe.expected_read(DEMCR, DWTENA);
         probe.expected_write(function(1), 0);
         let mut state = CortexMState::new();
         let mut common = CommonCoreState::new(0);
         let target = builtin_target(TARGET);
         let mut core = Core::new(&target, armv6m(probe, &mut state, &mut common));
+        core.set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
+            .unwrap();
 
         core.clear_all_hw_watchpoints().unwrap();
     }
 
     #[test]
     fn watchpoint_set_with_dwtena_clear_enables_the_dwt_first() {
+        // DWT_CTRL.NUMCOMP 1, ARMv6-M ARM C1.8.3
+        const ONE_COMPARATOR: u32 = 1 << 28;
         let mut probe = MockProbe::new(0);
         probe.expected_read(DEMCR, 0);
         probe.expected_write(DEMCR, DWTENA);
+        probe.expected_read(DWT_CTRL, ONE_COMPARATOR);
+        probe.expected_read(function(0), 0);
         expect_set(&mut probe, 0, ADDRESS, 0b0110);
         let mut state = CortexMState::new();
         let mut common = CommonCoreState::new(0);
 
         armv6m(probe, &mut state, &mut common)
-            .set_hw_watchpoint(0, ADDRESS.into(), WatchpointAccess::Write)
+            .set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
             .unwrap();
     }
 
@@ -1143,7 +1157,7 @@ mod tests {
             (WatchpointAccess::ReadWrite, 0b0111),
         ] {
             assert_eq!(
-                watchpoint_registers(0x2000_0100, access).unwrap(),
+                dwt_watchpoint::watchpoint_registers(0x2000_0100, WORD, access),
                 (0x2000_0100, 2, function)
             );
         }

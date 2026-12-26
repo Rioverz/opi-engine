@@ -95,8 +95,26 @@ pub enum BreakpointError {
 pub enum WatchpointError {
     /// No free hardware watchpoint unit
     NoFreeUnit,
-    /// The watchpoint address {0:#010x} is not word-aligned
-    NotWordAligned(u64),
+    /// All free watchpoint units are used by the firmware
+    WatchpointUnitsHeldByFirmware,
+    /// A different watchpoint is already set at {address:#010x}; clear it first
+    WatchpointConflict {
+        /// The address of the watchpoint already set.
+        address: u64,
+    },
+    /// Watchpoint length {len} refused: a power of two up to {max}, the address a multiple of it
+    WatchpointLength {
+        /// The length asked for.
+        len: u32,
+        /// The largest length the watchpoint units take.
+        max: u32,
+    },
+    /// Watchpoint length {len} refused: the largest length was never read, so 1, 2 or 4, the
+    /// address a multiple of it
+    WatchpointLengthUnread {
+        /// The length asked for.
+        len: u32,
+    },
     /// No watchpoint found at address {0:#010x}
     NotFound(u64),
 }

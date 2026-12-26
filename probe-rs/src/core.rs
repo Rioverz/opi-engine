@@ -1,6 +1,6 @@
 use crate::{
     CoreType, Endian, InstructionSet, MemoryInterface, Target,
-    error::{BreakpointError, Error, WatchpointError},
+    error::{BreakpointError, Error},
     memory::CoreMemoryInterface,
 };
 pub use probe_rs_target::Architecture;
@@ -162,33 +162,30 @@ pub(crate) trait CoreDriver: CoreInterface {
         Ok(0)
     }
 
-    /// The address each hardware watchpoint unit watches, `None` for a free unit.
-    fn hw_watchpoints(&mut self) -> Result<Vec<Option<u64>>, Error> {
-        Ok(vec![])
-    }
-
-    /// Sets a watchpoint on `addr` for `access`, using unit `unit_index`.
+    /// Sets a watchpoint on the `len` bytes at `addr` for `access`. A set
+    /// equal to one already set does nothing, and a different one at `addr`
+    /// is refused.
     fn set_hw_watchpoint(
         &mut self,
-        _unit_index: usize,
         _addr: u64,
+        _len: u32,
         _access: WatchpointAccess,
     ) -> Result<(), Error> {
         Err(Error::NotImplemented("hardware watchpoints"))
     }
 
-    /// Clears the watchpoint configured in unit `unit_index`.
-    fn clear_hw_watchpoint(&mut self, _unit_index: usize) -> Result<(), Error> {
+    /// Clears the watchpoint this session set on `addr`.
+    fn clear_hw_watchpoint(&mut self, _addr: u64) -> Result<(), Error> {
         Err(Error::NotImplemented("hardware watchpoints"))
     }
 
-    /// Disables every hardware watchpoint unit, whoever set it.
+    /// Clears every watchpoint this session set.
     fn clear_all_hw_watchpoints(&mut self) -> Result<(), Error> {
-        for (unit_index, watchpoint) in self.hw_watchpoints()?.into_iter().enumerate() {
-            if watchpoint.is_some() {
-                self.clear_hw_watchpoint(unit_index)?;
-            }
-        }
+        Ok(())
+    }
+
+    /// Disables every watchpoint unit this session did not set.
+    fn wipe_hw_watchpoints(&mut self) -> Result<(), Error> {
         Ok(())
     }
 
@@ -559,46 +556,46 @@ impl<'probe> Core<'probe> {
 
     /// Set a hardware watchpoint
     ///
-    /// This function will try to set a hardware watchpoint on `address` for `access`, re-using
-    /// the unit that already watches `address` if there is one.
+    /// This function will try to set a hardware watchpoint on the `len` bytes at `address`
+    /// for `access`. `len` is a power of two up to the largest the units take, and
+    /// `address` a multiple of it. A unit that this session did not set is never taken.
+    ///
+    /// Setting a watchpoint equal to one already set does nothing, also when the earlier set
+    /// of it failed. A different watchpoint at the same address is refused until that one
+    /// is cleared. After a failed set, or a failed write-back that was logged, clear the
+    /// watchpoint and set it again.
     #[tracing::instrument(skip(self))]
     pub fn set_hw_watchpoint(
         &mut self,
         address: u64,
+        len: u32,
         access: WatchpointAccess,
     ) -> Result<(), Error> {
-        let watchpoints = self.inner.hw_watchpoints()?;
-        let unit_index = match watchpoints.iter().position(|&wp| wp == Some(address)) {
-            Some(unit_index) => unit_index,
-            None => watchpoints
-                .iter()
-                .position(|wp| wp.is_none())
-                .ok_or(WatchpointError::NoFreeUnit)?,
-        };
-        self.inner.set_hw_watchpoint(unit_index, address, access)
+        self.inner.set_hw_watchpoint(address, len, access)
     }
 
     /// Clear a hardware watchpoint
     ///
-    /// This function will try to clear the hardware watchpoint on `address`.
+    /// This function will try to clear the hardware watchpoint this session set on `address`.
     #[tracing::instrument(skip(self))]
     pub fn clear_hw_watchpoint(&mut self, address: u64) -> Result<(), Error> {
-        let unit_index = self
-            .inner
-            .hw_watchpoints()?
-            .iter()
-            .position(|&wp| wp == Some(address))
-            .ok_or(WatchpointError::NotFound(address))?;
-        self.inner.clear_hw_watchpoint(unit_index)
+        self.inner.clear_hw_watchpoint(address)
     }
 
     /// Clear all hardware watchpoints
     ///
-    /// This function will clear every hardware watchpoint configured on the target, whoever set it.
+    /// This function will clear every hardware watchpoint this session set.
     /// Also used as a helper function in [`Session::drop`](crate::session::Session).
     #[tracing::instrument(skip(self))]
     pub fn clear_all_hw_watchpoints(&mut self) -> Result<(), Error> {
         self.inner.clear_all_hw_watchpoints()
+    }
+
+    /// Disables every hardware watchpoint unit this session did not set, as a debugger
+    /// before it may have left them. Call it right after attach.
+    #[tracing::instrument(skip(self))]
+    pub fn wipe_hw_watchpoints(&mut self) -> Result<(), Error> {
+        self.inner.wipe_hw_watchpoints()
     }
 
     /// Returns the architecture of the core.
