@@ -2,6 +2,7 @@ use probe_rs_target::{RawFlashAlgorithm, TransferEncoding};
 use tracing::Level;
 use zerocopy::IntoBytes;
 
+use super::TargetEffects;
 use super::keep_core::{check_kept_core_halt, failed_erase_error, reset_during_erase};
 use super::{FlashAlgorithm, FlashBuilder, FlashError, FlashPage, FlashProgress};
 use crate::architecture::arm::core::cortex_m::Vtor;
@@ -14,6 +15,7 @@ use crate::rtt::{Rtt, RttTarget, ScanRegion};
 use crate::{Core, InstructionSet, RegisterValue, core::CoreRegisters, session::Session};
 use crate::{CoreStatus, MemoryMappedRegister, Target};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::marker::PhantomData;
 use std::{
     fmt::Debug,
@@ -182,6 +184,12 @@ pub struct Flasher {
     pub(super) preserve_prepared_target_clock: bool,
     /// The erase keeps the core, so the algorithm load does not reset it.
     pub(super) keep_core: bool,
+    /// What this flasher did to the target since the last `take_effects`.
+    effects: TargetEffects,
+    /// An algorithm routine ran since the last reset or `take_effects`.
+    routine_ran: bool,
+    /// A step that may change flash started since the last `take_effects`.
+    flash_change_possible: bool,
 }
 
 /// The byte used to fill the stack when checking for stack overflows.
@@ -212,7 +220,22 @@ impl Flasher {
             read_flasher_rtt: false,
             preserve_prepared_target_clock: false,
             keep_core: false,
+            effects: TargetEffects::default(),
+            routine_ran: false,
+            flash_change_possible: false,
         })
+    }
+
+    /// Returns what this flasher did to the target since the last call.
+    pub(super) fn take_effects(&mut self) -> TargetEffects {
+        let mut effects = std::mem::take(&mut self.effects);
+        if std::mem::take(&mut self.routine_ran) {
+            effects.core_mut(self.core_index).ran_after_reset = true;
+        }
+        if std::mem::take(&mut self.flash_change_possible) {
+            effects.core_mut(self.core_index).flash_change_possible = true;
+        }
+        effects
     }
 
     /// Builder method to enable RTT.
@@ -239,6 +262,7 @@ impl Flasher {
             let mut core = session.core(self.core_index).map_err(FlashError::Core)?;
             core.halt(Duration::from_millis(500))
                 .map_err(FlashError::Core)?;
+            self.effects.core_mut(self.core_index).algorithm_loaded = true;
             Self::write_code(&self.flash_algorithm, &mut core)?;
             self.code_valid = true;
         }
@@ -264,14 +288,24 @@ impl Flasher {
         // TODO: we probably want a full system reset here to make sure peripherals don't interfere.
         if !self.preserve_prepared_target_clock && !self.keep_core {
             tracing::debug!("Reset and halt core {}", self.core_index);
-            core.reset_and_halt(Duration::from_millis(500))
-                .map_err(FlashError::ResetAndHalt)?;
+            let result = core.reset_and_halt(Duration::from_millis(500));
+            let effects = self.effects.core_mut(self.core_index);
+            if result.is_ok() {
+                effects.reset = true;
+                effects.unrecorded_reset_possible = false;
+                self.routine_ran = false;
+            } else {
+                // The reset may have run before the halt failed
+                effects.unrecorded_reset_possible = true;
+            }
+            result.map_err(FlashError::ResetAndHalt)?;
         } else if !core.core_halted().map_err(FlashError::Core)? {
             return Err(FlashError::PreparedTargetNotHalted);
         }
 
         // TODO: Possible special preparation of the target such as enabling faster clocks for the flash e.g.
 
+        self.effects.core_mut(self.core_index).algorithm_loaded = true;
         Self::write_code(algo, &mut core)
     }
 
@@ -351,6 +385,8 @@ impl Flasher {
         let mut flasher = ActiveFlasher::new(
             core,
             &self.flash_algorithm,
+            &mut self.routine_ran,
+            &mut self.flash_change_possible,
             progress,
             self.read_flasher_rtt,
             self.keep_core,
@@ -373,6 +409,8 @@ impl Flasher {
         ActiveFlasher::new(
             core,
             &self.flash_algorithm,
+            &mut self.routine_ran,
+            &mut self.flash_change_possible,
             progress,
             self.read_flasher_rtt,
             self.keep_core,
@@ -387,6 +425,13 @@ impl Flasher {
     ) -> Result<(), FlashError> {
         progress.started_erasing();
         let result = if session.has_sequence_erase_all() {
+            self.effects.chip_erase(&self.flash_algorithm.name);
+            self.effects.erase_sequence_ran = true;
+            self.flash_change_possible = true;
+            // The debug sequence may reset the chip without telling us
+            self.effects
+                .core_mut(self.core_index)
+                .unrecorded_reset_possible = true;
             session
                 .sequence_erase_all()
                 .map_err(|e| FlashError::ChipEraseFailed {
@@ -396,7 +441,16 @@ impl Flasher {
             self.loaded = false;
             Ok(())
         } else {
-            self.run_erase(session, progress, |active, _| active.erase_all())
+            // Set once the algorithm is loaded and its init has run
+            let erase_started = Cell::new(false);
+            let result = self.run_erase(session, progress, |active, _| {
+                erase_started.set(true);
+                active.erase_all()
+            });
+            if erase_started.get() {
+                self.effects.chip_erase(&self.flash_algorithm.name);
+            }
+            result
         };
 
         match result.is_ok() {
@@ -409,6 +463,26 @@ impl Flasher {
 
     /// Initializes the flashing algorithm for the [`Erase`] operation and provides an interface to it via the callback.
     pub fn run_erase<'p, T, F>(
+        &mut self,
+        session: &mut Session,
+        progress: &mut FlashProgress<'p>,
+        f: F,
+    ) -> Result<T, FlashError>
+    where
+        F: FnOnce(&mut ActiveFlasher<'_, 'p, Erase>, &mut [LoadedRegion]) -> Result<T, FlashError>,
+    {
+        let result = self.erase_with(session, progress, f);
+        // A reset in the init, the erase or the uninit marks the core alike
+        if matches!(&result, Err(error) if reset_during_erase(error)) {
+            self.effects
+                .core_mut(self.core_index)
+                .unrecorded_reset_possible = true;
+        }
+        result
+    }
+
+    /// Runs the erase of `run_erase`, which notes a reset it reports.
+    fn erase_with<'p, T, F>(
         &mut self,
         session: &mut Session,
         progress: &mut FlashProgress<'p>,
@@ -792,6 +866,10 @@ pub struct ActiveFlasher<'op, 'p, O: Operation> {
     rtt: Option<Rtt>,
     progress: &'op mut FlashProgress<'p>,
     flash_algorithm: &'op FlashAlgorithm,
+    /// Set when an algorithm routine runs.
+    routine_ran: &'op mut bool,
+    /// Set when an erase or program routine starts.
+    flash_change_possible: &'op mut bool,
     read_flasher_rtt: bool,
     keep_core: bool,
     /// Whether this flasher turned off watchpoints it must write back.
@@ -803,6 +881,8 @@ impl<'op, 'p, O: Operation> ActiveFlasher<'op, 'p, O> {
     fn new(
         mut core: Core<'op>,
         flash_algorithm: &'op FlashAlgorithm,
+        routine_ran: &'op mut bool,
+        flash_change_possible: &'op mut bool,
         progress: &'op mut FlashProgress<'p>,
         read_flasher_rtt: bool,
         keep_core: bool,
@@ -819,6 +899,8 @@ impl<'op, 'p, O: Operation> ActiveFlasher<'op, 'p, O> {
             rtt: None,
             progress,
             flash_algorithm,
+            routine_ran,
+            flash_change_possible,
             read_flasher_rtt,
             keep_core,
             watchpoints_off,
@@ -985,6 +1067,7 @@ impl<'op, 'p, O: Operation> ActiveFlasher<'op, 'p, O> {
 
     fn call_function(&mut self, registers: &Registers, init: bool) -> Result<(), FlashError> {
         tracing::debug!("Calling routine {:?}, init={})", registers, init);
+        *self.routine_ran = true;
 
         let algo = &self.flash_algorithm;
         let regs: &'static CoreRegisters = self.core.registers();
@@ -1461,6 +1544,7 @@ impl ActiveFlasher<'_, '_, Erase> {
         let timeout = Duration::from_millis(props.erase_sector_timeout as u64 * sector_count)
             .max(Duration::from_secs(300));
 
+        *self.flash_change_possible = true;
         let result = self
             .call_function_and_wait(
                 &Registers {
@@ -1497,6 +1581,7 @@ impl ActiveFlasher<'_, '_, Erase> {
         tracing::info!("Erasing sector at address {:#010x}", address);
         let t1 = Instant::now();
 
+        *self.flash_change_possible = true;
         let error_code = self.call_function_and_wait(
             &Registers {
                 pc: self.flash_algorithm.pc_erase_sector,
@@ -1568,6 +1653,7 @@ impl ActiveFlasher<'_, '_, Program> {
         page_address: u64,
         data_size: u64,
     ) -> Result<(), FlashError> {
+        *self.flash_change_possible = true;
         self.call_function(
             &Registers {
                 pc: self.flash_algorithm.pc_program_page,
@@ -1748,8 +1834,17 @@ mod tests {
             core.set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
                 .unwrap();
 
-            let flasher =
-                ActiveFlasher::<Erase>::new(core, &algorithm, &mut progress, false, false).unwrap();
+            let (mut routine_ran, mut change_possible) = (false, false);
+            let flasher = ActiveFlasher::<Erase>::new(
+                core,
+                &algorithm,
+                &mut routine_ran,
+                &mut change_possible,
+                &mut progress,
+                false,
+                false,
+            )
+            .unwrap();
             drop(flasher);
         }
 
@@ -1825,9 +1920,357 @@ mod tests {
             let core = Core::new(&target, attached_armv7m(probe, &mut state, &mut common));
 
             // Nor a status read when it is dropped
-            let flasher =
-                ActiveFlasher::<Erase>::new(core, &algorithm, &mut progress, false, false).unwrap();
+            let (mut routine_ran, mut change_possible) = (false, false);
+            let flasher = ActiveFlasher::<Erase>::new(
+                core,
+                &algorithm,
+                &mut routine_ran,
+                &mut change_possible,
+                &mut progress,
+                false,
+                false,
+            )
+            .unwrap();
             drop(flasher);
         }
+    }
+}
+
+// What a flasher reports it did to the target, on the fake session
+#[cfg(all(test, feature = "builtin-targets"))]
+mod effects_tests {
+    use super::{Flasher, STACK_FILL_BYTE};
+    use crate::architecture::arm::core::cortex_m::Vtor;
+    use crate::core::memory_mapped_registers::MemoryMappedRegister;
+    use crate::flashing::{CoreEffects, FlashError, FlashProgress, TargetEffects};
+    use crate::memory::MemoryInterface;
+    use crate::probe::Probe;
+    use crate::probe::fake_probe::FakeProbe;
+    use crate::{Permissions, Session};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    const CHIP: &str = "nrf51822_xxAC";
+    const CORE: usize = 0;
+
+    fn fake_session() -> (Session, crate::probe::fake_probe::MockCoreHandles) {
+        let (probe, handles) = FakeProbe::with_mocked_core_observable();
+        let session = Probe::from_specific_probe(Box::new(probe))
+            .attach(CHIP, Permissions::default())
+            .expect("attach fake probe");
+        (session, handles)
+    }
+
+    fn new_flasher(session: &Session) -> Flasher {
+        let target = session.target().clone();
+        Flasher::new(&target, CORE, &target.flash_algorithms[0]).expect("build flasher")
+    }
+
+    fn entry(effects: &TargetEffects) -> CoreEffects {
+        assert!(
+            effects.cores.iter().all(|e| e.core == CORE),
+            "an entry for a core the flasher did not use: {effects:?}"
+        );
+        effects
+            .cores
+            .iter()
+            .find(|e| e.core == CORE)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn halt(session: &mut Session) {
+        session
+            .core(CORE)
+            .unwrap()
+            .halt(Duration::from_millis(100))
+            .expect("halt mocked core");
+    }
+
+    fn run(session: &mut Session) {
+        session.core(CORE).unwrap().run().expect("run mocked core");
+    }
+
+    #[test]
+    fn a_first_load_whose_reset_fails_reports_a_possible_reset_and_no_reset() {
+        // The fake core never ends a reset and halt, so it times out
+        let (mut session, _) = fake_session();
+        run(&mut session);
+        let mut flasher = new_flasher(&session);
+        let error = flasher
+            .load(&mut session)
+            .expect_err("the fake reset times out");
+        assert!(matches!(error, FlashError::ResetAndHalt(_)), "{error:?}");
+        let core = entry(&flasher.take_effects());
+        assert!(!core.reset, "a reset is reported only once it returned Ok");
+        assert!(
+            core.unrecorded_reset_possible,
+            "the failed reset may have run"
+        );
+        assert!(!core.algorithm_loaded, "nothing was written");
+        assert!(!core.ran_after_reset, "a load alone runs no routine");
+    }
+
+    #[test]
+    fn a_load_that_keeps_the_halted_core_reports_no_reset() {
+        let (mut session, handles) = fake_session();
+        halt(&mut session);
+        let mut flasher = new_flasher(&session);
+        flasher.preserve_prepared_target_clock = true;
+        handles.reset_requests.store(0, Ordering::Relaxed);
+        let _ = flasher.load(&mut session);
+        let core = entry(&flasher.take_effects());
+        assert_eq!(handles.reset_requests.load(Ordering::Relaxed), 0);
+        assert!(!core.reset);
+        assert!(core.algorithm_loaded);
+    }
+
+    #[test]
+    fn a_load_whose_reset_fails_keeps_an_unrecorded_reset() {
+        // The fake reset and halt times out: only an Ok reset clears the mark
+        let (mut session, _) = fake_session();
+        let mut flasher = new_flasher(&session);
+        flasher.effects.core_mut(CORE).unrecorded_reset_possible = true;
+        let _ = flasher.load(&mut session);
+        let core = entry(&flasher.take_effects());
+        assert!(!core.reset);
+        assert!(core.unrecorded_reset_possible);
+    }
+
+    #[test]
+    fn a_load_refused_before_the_write_reports_no_algorithm() {
+        // Core running with the clock kept: refused before any write
+        let (mut session, _) = fake_session();
+        run(&mut session);
+        let mut flasher = new_flasher(&session);
+        flasher.preserve_prepared_target_clock = true;
+        let error = flasher
+            .load(&mut session)
+            .expect_err("a running core is refused");
+        assert!(
+            matches!(error, FlashError::PreparedTargetNotHalted),
+            "{error:?}"
+        );
+        let core = entry(&flasher.take_effects());
+        assert!(!core.algorithm_loaded);
+        assert!(!core.reset);
+        assert!(!core.ran_after_reset);
+
+        // Core status read fails: refused before any write
+        let (mut session, handles) = fake_session();
+        let mut flasher = new_flasher(&session);
+        flasher.preserve_prepared_target_clock = true;
+        handles.fail_status_read.store(true, Ordering::Relaxed);
+        let error = flasher
+            .load(&mut session)
+            .expect_err("a failed read fails the load");
+        assert!(matches!(error, FlashError::Core(_)), "{error:?}");
+        assert!(!entry(&flasher.take_effects()).algorithm_loaded);
+    }
+
+    #[test]
+    fn a_routine_after_the_reset_is_reported_even_when_it_fails() {
+        // The fake core never finishes a routine, so init times out
+        // The fake cannot load, so the algorithm counts as loaded after a reset
+        let (mut session, _) = fake_session();
+        let mut flasher = new_flasher(&session);
+        flasher.loaded = true;
+        flasher.code_valid = true;
+        flasher.effects.core_mut(CORE).reset = true;
+        halt(&mut session);
+        let mut progress = FlashProgress::empty();
+        let result = flasher.run_erase(&mut session, &mut progress, |_, _| Ok(()));
+        assert!(result.is_err(), "the fake core cannot finish init");
+        let core = entry(&flasher.take_effects());
+        assert!(core.reset);
+        assert!(core.ran_after_reset);
+
+        // A new load whose reset fails reports no reset, only a possible one
+        let _ = flasher.load(&mut session);
+        let core = entry(&flasher.take_effects());
+        assert!(!core.reset);
+        assert!(core.unrecorded_reset_possible);
+        assert!(!core.ran_after_reset);
+    }
+
+    #[test]
+    fn a_chip_erase_whose_load_or_init_fails_reports_no_chip_erase() {
+        let (mut session, _) = fake_session();
+        assert!(
+            !session.has_sequence_erase_all(),
+            "this row needs the algorithm path"
+        );
+        // Init fails, the algorithm counted as loaded since the fake cannot load
+        let mut flasher = new_flasher(&session);
+        flasher.loaded = true;
+        flasher.code_valid = true;
+        halt(&mut session);
+        let mut progress = FlashProgress::empty();
+        let result = flasher.run_erase_all(&mut session, &mut progress);
+        assert!(matches!(result, Err(FlashError::Init(_))), "{result:?}");
+        let effects = flasher.take_effects();
+        assert!(effects.chip_erased_algorithms.is_empty());
+
+        // Load refused
+        run(&mut session);
+        let mut flasher = new_flasher(&session);
+        flasher.preserve_prepared_target_clock = true;
+        let result = flasher.run_erase_all(&mut session, &mut progress);
+        assert!(
+            matches!(result, Err(FlashError::PreparedTargetNotHalted)),
+            "{result:?}"
+        );
+        let effects = flasher.take_effects();
+        assert!(effects.chip_erased_algorithms.is_empty());
+    }
+
+    #[test]
+    fn a_reset_seen_during_an_erase_is_reported_as_possible_on_its_core() {
+        let shapes = [
+            || FlashError::KeepCoreResetDuringErase,
+            || FlashError::Init(Box::new(FlashError::KeepCoreResetDuringErase)),
+            || FlashError::Uninit(Box::new(FlashError::KeepCoreResetDuringErase)),
+            || FlashError::ChipEraseFailed {
+                source: Box::new(FlashError::KeepCoreResetDuringErase),
+            },
+        ];
+        for shape in shapes {
+            let (mut session, _) = fake_session();
+            let mut flasher = new_flasher(&session);
+            // Counted as loaded and no init routine, so the erase step itself is reached
+            flasher.loaded = true;
+            flasher.code_valid = true;
+            flasher.flash_algorithm.pc_init = None;
+            flasher.flash_algorithm.pc_uninit = None;
+            flasher.keep_core = true;
+            halt(&mut session);
+            // State before: a routine ran, no unrecorded reset yet
+            flasher.routine_ran = true;
+            let mut progress = FlashProgress::empty();
+            let wanted = shape().to_string();
+            let error = flasher
+                .run_erase(&mut session, &mut progress, |_, _| Err::<(), _>(shape()))
+                .expect_err("the erase error is returned");
+            assert_eq!(error.to_string(), wanted);
+            let core = entry(&flasher.take_effects());
+            assert!(core.unrecorded_reset_possible, "{wanted}");
+            assert!(!core.reset, "{wanted}: probe-rs did not start it");
+            assert!(core.ran_after_reset, "{wanted}");
+        }
+
+        // Another erase error is no possible reset
+        let (mut session, _) = fake_session();
+        let mut flasher = new_flasher(&session);
+        flasher.loaded = true;
+        flasher.code_valid = true;
+        flasher.flash_algorithm.pc_init = None;
+        flasher.flash_algorithm.pc_uninit = None;
+        halt(&mut session);
+        let mut progress = FlashProgress::empty();
+        let _ = flasher.run_erase(&mut session, &mut progress, |_, _| {
+            Err::<(), _>(FlashError::ChipEraseNotSupported)
+        });
+        assert!(!entry(&flasher.take_effects()).unrecorded_reset_possible);
+    }
+
+    // Vector table and reset handler the resetting fake core halts at
+    const VECTOR_TABLE: u64 = 0x2000_1000;
+    const RESET_HANDLER: u32 = 0x0000_00c0;
+    const RESET_VECTOR_OFFSET: u64 = 4;
+
+    // Keep-core flasher on a fake core whose routine at `routine` ends at the reset handler
+    fn resetting_in(routine: impl Fn(&Flasher) -> Option<u64>) -> (Session, Flasher) {
+        let (session, _) = fake_session();
+        let mut flasher = new_flasher(&session);
+        drop(session);
+        // The fake core matches the PC with the Thumb bit cleared
+        let pc = routine(&flasher).expect("the algorithm has this routine") & !1;
+        let (probe, _, _) = FakeProbe::with_mocked_core_resetting_in_routine_at(pc);
+        let mut session = Probe::from_specific_probe(Box::new(probe))
+            .attach(CHIP, Permissions::default())
+            .expect("attach fake probe");
+        // Counted as loaded, so the routines run without a load
+        flasher.loaded = true;
+        flasher.code_valid = true;
+        flasher.keep_core = true;
+        halt(&mut session);
+        let mut core = session.core(CORE).unwrap();
+        core.write_word_32(Vtor::get_mmio_address(), VECTOR_TABLE as u32)
+            .unwrap();
+        core.write_word_32(VECTOR_TABLE + RESET_VECTOR_OFFSET, RESET_HANDLER | 1)
+            .unwrap();
+        // The stack fill that a load writes, as the stack check reads it after each routine
+        let algorithm = &flasher.flash_algorithm;
+        core.write_word_8(algorithm.stack_top - algorithm.stack_size, STACK_FILL_BYTE)
+            .unwrap();
+        drop(core);
+        (session, flasher)
+    }
+
+    fn reset_cause(error: &FlashError) -> bool {
+        matches!(
+            error,
+            FlashError::Init(cause) | FlashError::Uninit(cause)
+                if matches!(
+                    cause.downcast_ref::<FlashError>(),
+                    Some(FlashError::KeepCoreResetDuringErase)
+                )
+        )
+    }
+
+    #[test]
+    fn a_reset_seen_by_the_init_routine_is_reported_as_possible_on_its_core() {
+        let (mut session, mut flasher) = resetting_in(|f| f.flash_algorithm.pc_init);
+        let mut progress = FlashProgress::empty();
+        let mut erased = false;
+        let error = flasher
+            .run_erase(&mut session, &mut progress, |_, _| {
+                erased = true;
+                Ok(())
+            })
+            .expect_err("the reset fails the init");
+        assert!(
+            matches!(&error, FlashError::Init(_)) && reset_cause(&error),
+            "{error:?}"
+        );
+        assert!(!erased, "no erase after a failed init");
+        let core = entry(&flasher.take_effects());
+        assert!(core.unrecorded_reset_possible);
+        assert!(!core.reset, "probe-rs did not start it");
+    }
+
+    #[test]
+    fn a_reset_seen_by_the_uninit_after_an_erase_is_reported_as_possible_on_its_core() {
+        let (mut session, mut flasher) = resetting_in(|f| f.flash_algorithm.pc_uninit);
+        let mut progress = FlashProgress::empty();
+        let error = flasher
+            .run_erase(&mut session, &mut progress, |_, _| Ok(()))
+            .expect_err("the reset fails the uninit");
+        assert!(
+            matches!(&error, FlashError::Uninit(_)) && reset_cause(&error),
+            "{error:?}"
+        );
+        let core = entry(&flasher.take_effects());
+        assert!(core.unrecorded_reset_possible);
+        assert!(!core.reset, "probe-rs did not start it");
+    }
+
+    #[test]
+    fn a_reset_seen_by_the_uninit_after_a_failed_erase_is_reported_as_possible_on_its_core() {
+        let (mut session, mut flasher) = resetting_in(|f| f.flash_algorithm.pc_uninit);
+        let mut progress = FlashProgress::empty();
+        let error = flasher
+            .run_erase(&mut session, &mut progress, |_, _| {
+                Err::<(), _>(FlashError::ChipEraseNotSupported)
+            })
+            .expect_err("the erase fails");
+        // The reset the uninit saw wins over the erase error
+        assert!(
+            matches!(&error, FlashError::Uninit(_)) && reset_cause(&error),
+            "{error:?}"
+        );
+        let core = entry(&flasher.take_effects());
+        assert!(core.unrecorded_reset_possible);
+        assert!(!core.reset, "probe-rs did not start it");
     }
 }

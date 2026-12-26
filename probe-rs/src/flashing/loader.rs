@@ -15,7 +15,7 @@ use yaml_serde::Value;
 use super::builder::FlashBuilder;
 use super::compare::{self, CompareChain, CompareOutcome, Purpose};
 use super::host_flasher::HostSideFlasher;
-use super::{DownloadOptions, FileDownloadError, FlashError, Flasher};
+use super::{DownloadOptions, FileDownloadError, FlashError, Flasher, TargetEffects};
 use crate::Target;
 use crate::config::Registry;
 use crate::flashing::progress::ProgressOperation;
@@ -77,6 +77,8 @@ trait FlasherOps {
     fn layouts_mut(&mut self) -> Vec<&mut FlashLayout>;
     /// Returns `true` if the flasher has nothing to erase or program.
     fn is_empty(&self) -> bool;
+    /// Returns what the flasher did to the target since the last call.
+    fn take_effects(&mut self) -> TargetEffects;
 }
 
 impl FlasherOps for Flasher {
@@ -194,6 +196,9 @@ impl FlasherOps for Flasher {
         self.regions
             .iter()
             .all(|region| region.flash_layout().is_empty())
+    }
+    fn take_effects(&mut self) -> TargetEffects {
+        Flasher::take_effects(self)
     }
 }
 
@@ -319,6 +324,9 @@ impl FlasherOps for HostSideFlasher {
             .iter()
             .all(|region| region.flash_layout().is_empty())
     }
+    fn take_effects(&mut self) -> TargetEffects {
+        HostSideFlasher::take_effects(self)
+    }
 }
 
 /// One way to download data to the target.
@@ -363,6 +371,9 @@ trait DownloadMethod {
         session: &mut Session,
         progress: &mut FlashProgress<'_>,
     ) -> Result<(), FlashError>;
+
+    /// Returns what the method did to the target since the last call.
+    fn take_effects(&mut self) -> TargetEffects;
 }
 
 /// Downloads to flash through a [`FlasherOps`] implementation.
@@ -582,11 +593,17 @@ impl DownloadMethod for FlashDownload {
         );
         self.flasher.verify(session, progress)
     }
+
+    fn take_effects(&mut self) -> TargetEffects {
+        self.flasher.take_effects()
+    }
 }
 
 /// Downloads the RAM data of a flash loader.
 struct RamDownload<'a> {
     loader: &'a FlashLoader,
+    /// What the RAM download did to the target since the last `take_effects`.
+    effects: TargetEffects,
 }
 
 impl DownloadMethod for RamDownload<'_> {
@@ -632,7 +649,8 @@ impl DownloadMethod for RamDownload<'_> {
         options: &mut DownloadOptions,
         _chip_erase_pending: &mut bool,
     ) -> Result<(), FlashError> {
-        self.loader.download_ram(session, options)
+        self.loader
+            .download_ram(session, options, &mut self.effects)
     }
 
     fn verify(
@@ -641,6 +659,10 @@ impl DownloadMethod for RamDownload<'_> {
         _progress: &mut FlashProgress<'_>,
     ) -> Result<(), FlashError> {
         self.loader.verify_ram(session)
+    }
+
+    fn take_effects(&mut self) -> TargetEffects {
+        std::mem::take(&mut self.effects)
     }
 }
 
@@ -1310,7 +1332,18 @@ impl FlashLoader {
         session: &mut Session,
         progress: &mut FlashProgress<'_>,
     ) -> Result<(), FlashError> {
-        self.verify_with(session, progress, false)
+        self.verify_with(session, progress, false, &mut TargetEffects::default())
+    }
+
+    /// Verifies data on the device, and returns what the verify did to the target.
+    pub fn verify_reporting(
+        &self,
+        session: &mut Session,
+        progress: &mut FlashProgress<'_>,
+    ) -> (Result<(), FlashError>, TargetEffects) {
+        let mut effects = TargetEffects::default();
+        let result = self.verify_with(session, progress, false, &mut effects);
+        (result, effects)
     }
 
     /// Verifies data on the device, with `preserve_prepared_target_clock` as in
@@ -1320,6 +1353,7 @@ impl FlashLoader {
         session: &mut Session,
         progress: &mut FlashProgress<'_>,
         preserve_prepared_target_clock: bool,
+        effects: &mut TargetEffects,
     ) -> Result<(), FlashError> {
         let (mut plan, _) =
             self.prepare_plan(session, false, &[], false, preserve_prepared_target_clock)?;
@@ -1330,7 +1364,9 @@ impl FlashLoader {
 
         let mut plan = plan.into_iter();
         while let Some(mut method) = plan.next() {
-            if let Err(error) = method.verify(session, progress) {
+            let result = method.verify(session, progress);
+            effects.join(method.take_effects());
+            if let Err(error) = result {
                 // Each Verify bar needs an end, or a later Verify bar takes its events.
                 for mut method in plan {
                     method.skip_verify(progress);
@@ -1348,7 +1384,28 @@ impl FlashLoader {
     pub fn commit(
         &self,
         session: &mut Session,
+        options: DownloadOptions,
+    ) -> Result<(), FlashError> {
+        self.commit_with(session, options, &mut TargetEffects::default())
+    }
+
+    /// Writes all the stored data chunks to flash, and returns what the download did to the
+    /// target.
+    pub fn commit_reporting(
+        &self,
+        session: &mut Session,
+        options: DownloadOptions,
+    ) -> (Result<(), FlashError>, TargetEffects) {
+        let mut effects = TargetEffects::default();
+        let result = self.commit_with(session, options, &mut effects);
+        (result, effects)
+    }
+
+    fn commit_with(
+        &self,
+        session: &mut Session,
         mut options: DownloadOptions,
+        effects: &mut TargetEffects,
     ) -> Result<(), FlashError> {
         tracing::debug!("Committing FlashLoader!");
         let (mut plan, host_plan) = self.prepare_plan(
@@ -1376,6 +1433,7 @@ impl FlashLoader {
                 session,
                 &mut options.progress,
                 options.preserve_prepared_target_clock,
+                effects,
             ) {
                 Ok(()) => {
                     tracing::info!("The target holds the image already, skipping the download");
@@ -1399,7 +1457,9 @@ impl FlashLoader {
 
         let mut chip_erase_pending = options.do_chip_erase;
         for mut method in plan {
-            method.download(session, &mut options, &mut chip_erase_pending)?;
+            let result = method.download(session, &mut options, &mut chip_erase_pending);
+            effects.join(method.take_effects());
+            result?;
         }
 
         Ok(())
@@ -1410,6 +1470,7 @@ impl FlashLoader {
         &self,
         session: &mut Session,
         options: &mut DownloadOptions,
+        effects: &mut TargetEffects,
     ) -> Result<(), FlashError> {
         tracing::debug!("Committing RAM!");
 
@@ -1428,22 +1489,26 @@ impl FlashLoader {
                 .enumerate()
                 .filter(|(_, c)| cores_to_reset.contains(&c.name))
             {
-                session
+                let mut core = session
                     .core(core_to_reset_index)
-                    .and_then(|mut core| {
-                        if skip_reset_on_ram_boot {
-                            tracing::debug!(
-                                " -- action: vector table in RAM, assuming RAM boot, halting"
-                            );
-                            core.halt(Duration::from_millis(500))
-                        } else {
-                            tracing::debug!(
-                                " -- action: vector table in RAM, assuming RAM boot, resetting and halting"
-                            );
-                            core.reset_and_halt(Duration::from_millis(500))
-                        }
-                    })
                     .map_err(FlashError::Core)?;
+                if skip_reset_on_ram_boot {
+                    tracing::debug!(" -- action: vector table in RAM, assuming RAM boot, halting");
+                    core.halt(Duration::from_millis(500))
+                        .map_err(FlashError::Core)?;
+                } else {
+                    tracing::debug!(
+                        " -- action: vector table in RAM, assuming RAM boot, resetting and halting"
+                    );
+                    let result = core.reset_and_halt(Duration::from_millis(500));
+                    let core_effects = effects.core_mut(core_to_reset_index);
+                    match result {
+                        Ok(_) => core_effects.reset = true,
+                        // The reset may have run before the halt failed
+                        Err(_) => core_effects.unrecorded_reset_possible = true,
+                    }
+                    result.map_err(FlashError::Core)?;
+                }
             }
 
             session.prepare_loading_to_ram().map_err(FlashError::Core)?;
@@ -1686,7 +1751,10 @@ impl FlashLoader {
             .collect::<Vec<_>>();
 
         // Commit RAM last, because NVM flashing overwrites RAM.
-        plan.push(Box::new(RamDownload { loader: self }));
+        plan.push(Box::new(RamDownload {
+            loader: self,
+            effects: TargetEffects::default(),
+        }));
 
         Ok((plan, flash_sequence.is_some()))
     }
@@ -1863,5 +1931,1000 @@ impl FlashLoader {
             .data
             .iter()
             .map(|(address, data)| (*address, data.as_slice()))
+    }
+}
+
+// Reset before a RAM-boot image is written, on the fake session
+#[cfg(all(test, feature = "builtin-targets"))]
+mod ram_boot_tests {
+    use crate::config::MemoryRegion;
+    use crate::flashing::{DownloadOptions, FlashError, TargetEffects};
+    use crate::probe::Probe;
+    use crate::probe::fake_probe::FakeProbe;
+    use crate::{Permissions, Session, Target};
+
+    const CHIP: &str = "nrf51822_xxAC";
+    const IMAGE: [u8; 8] = [0x11; 8];
+
+    fn attach(target: impl Into<crate::config::TargetSelector>) -> Session {
+        let (probe, _) = FakeProbe::with_mocked_core_observable();
+        attach_probe(probe, target)
+    }
+
+    fn attach_probe(probe: FakeProbe, target: impl Into<crate::config::TargetSelector>) -> Session {
+        Probe::from_specific_probe(Box::new(probe))
+            .attach(target, Permissions::default())
+            .expect("attach fake probe")
+    }
+
+    fn target(skip_reset_on_ram_boot: bool) -> Target {
+        let mut target = attach(CHIP).target().clone();
+        target.skip_reset_on_ram_boot = skip_reset_on_ram_boot;
+        target
+    }
+
+    // A RAM-boot image at the start of the first RAM region its cores can boot from
+    fn ram_boot_commit(
+        skip_reset_on_ram_boot: bool,
+    ) -> (Result<(), FlashError>, TargetEffects, Vec<String>) {
+        let (probe, _) = FakeProbe::with_mocked_core_observable();
+        ram_boot_commit_on(probe, skip_reset_on_ram_boot)
+    }
+
+    fn ram_boot_commit_on(
+        probe: FakeProbe,
+        skip_reset_on_ram_boot: bool,
+    ) -> (Result<(), FlashError>, TargetEffects, Vec<String>) {
+        let mut session = attach_probe(probe, target(skip_reset_on_ram_boot));
+        let ram = session
+            .target()
+            .memory_map
+            .iter()
+            .find_map(|region| match region {
+                MemoryRegion::Ram(ram) if !ram.cores.is_empty() => Some(ram.clone()),
+                _ => None,
+            })
+            .expect("a RAM region with cores");
+        let mut loader = session.target().flash_loader();
+        loader.add_data(ram.range.start, &IMAGE).unwrap();
+        loader.set_vector_table_addr(ram.range.start);
+        let (result, effects) = loader.commit_reporting(&mut session, DownloadOptions::default());
+        (result, effects, ram.cores)
+    }
+
+    fn reset_cores(effects: &TargetEffects) -> Vec<usize> {
+        effects
+            .cores
+            .iter()
+            .filter(|e| e.reset)
+            .map(|e| e.core)
+            .collect()
+    }
+
+    // The fake core does not finish a reset and halt, so no reset returned Ok
+    #[test]
+    fn a_ram_boot_image_whose_reset_fails_reports_a_possible_reset_of_each_core_of_its_region() {
+        let (_, effects, cores) = ram_boot_commit(false);
+        let session = attach(CHIP);
+        let wanted: Vec<usize> = session
+            .target()
+            .cores
+            .iter()
+            .enumerate()
+            .filter(|(_, core)| cores.contains(&core.name))
+            .map(|(index, _)| index)
+            .collect();
+        assert!(!wanted.is_empty());
+        assert!(reset_cores(&effects).is_empty(), "{effects:?}");
+        let possible: Vec<usize> = effects
+            .cores
+            .iter()
+            .filter(|e| e.unrecorded_reset_possible)
+            .map(|e| e.core)
+            .collect();
+        assert_eq!(possible, wanted);
+        assert!(
+            effects.cores.iter().all(|e| wanted.contains(&e.core)),
+            "an entry for a core outside the region: {effects:?}"
+        );
+    }
+
+    // This fake core halts on a reset when vector catch is set
+    #[test]
+    fn a_ram_boot_image_whose_reset_works_reports_the_reset_of_each_core_of_its_region() {
+        let (probe, _, _) = FakeProbe::with_mocked_core_running_routines();
+        let (result, effects, cores) = ram_boot_commit_on(probe, false);
+        let session = attach(CHIP);
+        let wanted: Vec<usize> = session
+            .target()
+            .cores
+            .iter()
+            .enumerate()
+            .filter(|(_, core)| cores.contains(&core.name))
+            .map(|(index, _)| index)
+            .collect();
+        assert!(!wanted.is_empty());
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(reset_cores(&effects), wanted, "{effects:?}");
+        assert!(
+            effects.cores.iter().all(|e| !e.unrecorded_reset_possible),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_ram_boot_image_that_skips_the_reset_reports_none() {
+        let (result, effects, _) = ram_boot_commit(true);
+        // The halt works on the fake core, so the write after it is reached
+        assert!(result.is_ok(), "{result:?}");
+        assert!(reset_cores(&effects).is_empty(), "{effects:?}");
+    }
+}
+
+#[cfg(all(test, feature = "builtin-targets"))]
+mod forget_load_tests {
+    use super::{FlashError, FlashProgress, Flasher};
+    use crate::probe::Probe;
+    use crate::probe::fake_probe::FakeProbe;
+    use crate::{Permissions, Session};
+    use std::time::Duration;
+
+    const CHIP: &str = "nrf51822_xxAC";
+    const CORE: usize = 0;
+
+    // A flasher whose algorithm counts as loaded, on a halted fake core
+    fn loaded_flasher() -> (Session, Flasher) {
+        let (probe, _) = FakeProbe::with_mocked_core_observable();
+        let mut session = Probe::from_specific_probe(Box::new(probe))
+            .attach(CHIP, Permissions::default())
+            .expect("attach fake probe");
+        let target = session.target().clone();
+        let mut flasher =
+            Flasher::new(&target, CORE, &target.flash_algorithms[0]).expect("build flasher");
+        flasher.loaded = true;
+        flasher.code_valid = true;
+        session
+            .core(CORE)
+            .unwrap()
+            .halt(Duration::from_millis(100))
+            .expect("halt mocked core");
+        (session, flasher)
+    }
+
+    #[test]
+    fn a_loaded_flasher_runs_its_routine_without_a_new_load() {
+        // The fake core never finishes a routine, so init times out
+        let (mut session, mut flasher) = loaded_flasher();
+        let result = flasher.run_erase_all(&mut session, &mut FlashProgress::empty());
+        assert!(matches!(result, Err(FlashError::Init(_))), "{result:?}");
+    }
+}
+
+#[cfg(all(test, feature = "builtin-targets"))]
+mod flash_change_tests {
+    use super::{FlashProgress, Flasher};
+    use crate::flashing::{CoreEffects, Erase, FlashSector, TargetEffects};
+    use crate::probe::Probe;
+    use crate::probe::fake_probe::FakeProbe;
+    use crate::{Permissions, Session};
+    use std::time::Duration;
+
+    const CHIP: &str = "nrf51822_xxAC";
+    const CORE: usize = 0;
+    const SECOND_CORE: usize = 1;
+    // The first nRF51 sector
+    const SECTOR: FlashSector = FlashSector {
+        address: 0,
+        size: 0x400,
+    };
+
+    // A flasher whose algorithm counts as loaded, on a halted fake core that
+    // never ends a routine
+    fn loaded_flasher() -> (Session, Flasher) {
+        let (probe, _) = FakeProbe::with_mocked_core_observable();
+        let mut session = Probe::from_specific_probe(Box::new(probe))
+            .attach(CHIP, Permissions::default())
+            .expect("attach fake probe");
+        let target = session.target().clone();
+        let mut flasher =
+            Flasher::new(&target, CORE, &target.flash_algorithms[0]).expect("build flasher");
+        flasher.loaded = true;
+        flasher.code_valid = true;
+        session
+            .core(CORE)
+            .unwrap()
+            .halt(Duration::from_millis(100))
+            .expect("halt mocked core");
+        (session, flasher)
+    }
+
+    #[test]
+    fn a_failed_init_routine_reports_no_possible_flash_change() {
+        let (mut session, mut flasher) = loaded_flasher();
+        let result = flasher.run_erase_all(&mut session, &mut FlashProgress::empty());
+        assert!(
+            result.is_err(),
+            "the init routine never ends on the fake core"
+        );
+        let effects = flasher.take_effects();
+        assert!(!effects.flash_change_possible(), "{effects:?}");
+        // The init routine did run, so only an erase or program routine counts
+        assert!(
+            effects
+                .cores
+                .iter()
+                .any(|core| core.core == CORE && core.ran_after_reset),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_first_erase_that_fails_still_reports_a_possible_flash_change() {
+        let (mut session, mut flasher) = loaded_flasher();
+        let mut progress = FlashProgress::empty();
+        let result = flasher
+            .activate::<Erase>(&mut session, &mut progress)
+            .expect("activate the loaded algorithm")
+            .erase_sector(&SECTOR);
+        assert!(
+            result.is_err(),
+            "the erase routine never ends on the fake core"
+        );
+        let effects = flasher.take_effects();
+        assert!(effects.flash_change_possible(), "{effects:?}");
+        assert!(
+            effects
+                .cores
+                .iter()
+                .any(|core| core.core == CORE && core.flash_change_possible),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_flash_change_on_a_second_core_marks_that_core_only_and_outlives_its_reset() {
+        let mut first = TargetEffects::default();
+        first.core_mut(CORE).ran_after_reset = true;
+        let mut second = TargetEffects::default();
+        second.core_mut(SECOND_CORE).flash_change_possible = true;
+        first.join(second);
+        let mut later_reset = TargetEffects::default();
+        later_reset.core_mut(SECOND_CORE).reset = true;
+        first.join(later_reset);
+
+        assert!(first.flash_change_possible(), "{first:?}");
+        let flags: Vec<(usize, bool)> = first
+            .cores
+            .iter()
+            .map(|core: &CoreEffects| (core.core, core.flash_change_possible))
+            .collect();
+        assert_eq!(flags, [(CORE, false), (SECOND_CORE, true)]);
+    }
+}
+
+#[cfg(all(test, feature = "builtin-targets"))]
+mod shared_ram_tests {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::architecture::arm::sequences::{ArmDebugSequence, DebugEraseSequence};
+    use crate::architecture::arm::{ArmDebugInterface, ArmError};
+    use crate::config::{DebugSequence, MemoryRegion};
+    use crate::flashing::{
+        DebugFlashSequence, DownloadOptions, FlashError, FlashProgress, Flasher, ProgressEvent,
+        ProgressOperation, TargetEffects,
+    };
+    use crate::probe::Probe;
+    use crate::probe::fake_probe::{FakeProbe, RoutineRun, RoutineRuns};
+    use crate::{Error, Permissions, Session, Target};
+
+    const CHIP: &str = "nrf51822_xxAC";
+    const ALGORITHM: &str = "nrf51xxx";
+    // Each algorithm's code is filled with its own byte, so a run tells whose code it ran in
+    const CODE_A: u8 = 0xa1;
+    const CODE_B: u8 = 0xb2;
+    // B's entry points sit past A's, so a run tells whose routine it was
+    const ENTRY_SHIFT_B: u64 = 4;
+    const REGION_B: std::ops::Range<u64> = 0x0010_0000..0x0010_1000;
+    const PAGE: usize = 0x400;
+
+    // nRF51822 with a second flash region on its own algorithm. Both algorithms
+    // load at the same RAM address, on the same core, and both chip erase.
+    fn two_algorithm_target() -> Target {
+        let (probe, _) = FakeProbe::with_mocked_core_observable();
+        let mut target = Probe::from_specific_probe(Box::new(probe))
+            .attach(CHIP, Permissions::default())
+            .expect("attach fake probe")
+            .target()
+            .clone();
+        let mut a = target
+            .flash_algorithms
+            .iter()
+            .find(|algorithm| algorithm.name == ALGORITHM)
+            .expect("the nRF51 algorithm")
+            .clone();
+        let region_a = target
+            .memory_map
+            .iter()
+            .find_map(MemoryRegion::as_nvm_region)
+            .expect("the nRF51 flash")
+            .clone();
+        a.default = true;
+        a.instructions.fill(CODE_A);
+        // Each algorithm covers only its own region
+        a.flash_properties.address_range = region_a.range.clone();
+        let mut b = a.clone();
+        b.name = "region_b".to_string();
+        b.instructions.fill(CODE_B);
+        b.flash_properties.address_range = REGION_B;
+        b.pc_init = b.pc_init.map(|pc| pc + ENTRY_SHIFT_B);
+        b.pc_uninit = b.pc_uninit.map(|pc| pc + ENTRY_SHIFT_B);
+        b.pc_program_page = b.pc_program_page.map(|pc| pc + ENTRY_SHIFT_B);
+        b.pc_erase_sector = b.pc_erase_sector.map(|pc| pc + ENTRY_SHIFT_B);
+        b.pc_erase_all = b.pc_erase_all.map(|pc| pc + ENTRY_SHIFT_B);
+        let mut region_b = region_a;
+        region_b.name = Some("region_b".to_string());
+        region_b.range = REGION_B;
+        target.flash_algorithms = vec![a, b];
+        target.memory_map.push(MemoryRegion::Nvm(region_b));
+        target
+    }
+
+    // The entry points of an algorithm as it is placed in RAM
+    fn entries(target: &Target, index: usize) -> HashSet<u64> {
+        let flasher = Flasher::new(target, 0, &target.flash_algorithms[index]).expect("flasher");
+        let algorithm = &flasher.flash_algorithm;
+        [
+            algorithm.pc_init,
+            algorithm.pc_uninit,
+            Some(algorithm.pc_program_page),
+            Some(algorithm.pc_erase_sector),
+            algorithm.pc_erase_all,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|pc| pc & !1)
+        .collect()
+    }
+
+    fn chip_erase_both(
+        target: &Target,
+    ) -> (Result<(), FlashError>, TargetEffects, Vec<RoutineRun>) {
+        let (probe, _, runs) = FakeProbe::with_mocked_core_running_routines();
+        let mut session = Probe::from_specific_probe(Box::new(probe))
+            .attach(target.clone(), Permissions::default())
+            .expect("attach fake probe");
+        let mut loader = session.target().flash_loader();
+        loader.add_data(0, &[0x55; PAGE]).unwrap();
+        loader.add_data(REGION_B.start, &[0x66; PAGE]).unwrap();
+        let options = DownloadOptions {
+            do_chip_erase: true,
+            ..DownloadOptions::default()
+        };
+        let (result, effects) = loader.commit_reporting(&mut session, options);
+        let runs = runs.lock().unwrap().clone();
+        (result, effects, runs)
+    }
+
+    #[test]
+    fn a_chip_erase_with_two_algorithms_at_one_address_runs_each_routine_in_its_own_code() {
+        let target = two_algorithm_target();
+        let (a, b) = (entries(&target, 0), entries(&target, 1));
+        assert!(
+            a.is_disjoint(&b),
+            "the test needs entry points that tell A from B"
+        );
+        let (result, _, runs) = chip_erase_both(&target);
+        assert!(result.is_ok(), "{result:?}");
+
+        let routines: Vec<(char, &RoutineRun)> = runs
+            .iter()
+            .filter_map(|run| {
+                if a.contains(&run.pc) {
+                    Some(('A', run))
+                } else if b.contains(&run.pc) {
+                    Some(('B', run))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for owner in ['A', 'B'] {
+            assert!(
+                routines.iter().any(|(ran, _)| *ran == owner),
+                "no routine of {owner}: {routines:x?}"
+            );
+        }
+        for (owner, run) in &routines {
+            let code = if *owner == 'A' { CODE_A } else { CODE_B };
+            assert_eq!(
+                run.byte, code,
+                "a routine of {owner} ran in other code: {routines:x?}"
+            );
+        }
+    }
+
+    // The chip erase rows: a download on the fake core, with the routines,
+    // sequence calls and progress events it made
+    struct Download {
+        result: Result<(), FlashError>,
+        effects: TargetEffects,
+        runs: Vec<RoutineRun>,
+        events: Vec<ProgressEvent>,
+    }
+
+    fn download(target: &Target, do_chip_erase: bool) -> Download {
+        download_failing_at(target, do_chip_erase, None)
+    }
+
+    // A download on a fake core where a run that starts at `failing` returns 1
+    fn download_failing_at(target: &Target, do_chip_erase: bool, failing: Option<u64>) -> Download {
+        let (probe, _, runs) = match failing {
+            Some(pc) => FakeProbe::with_mocked_core_failing_routine_at(pc),
+            None => FakeProbe::with_mocked_core_running_routines(),
+        };
+        let mut session = Probe::from_specific_probe(Box::new(probe))
+            .attach(target.clone(), Permissions::default())
+            .expect("attach fake probe");
+        let mut loader = session.target().flash_loader();
+        loader.add_data(0, &[0x55; PAGE]).unwrap();
+        loader.add_data(REGION_B.start, &[0x66; PAGE]).unwrap();
+        let mut events = Vec::new();
+        let options = DownloadOptions {
+            do_chip_erase,
+            progress: FlashProgress::new(|event| events.push(event)),
+            ..DownloadOptions::default()
+        };
+        let (result, effects) = loader.commit_reporting(&mut session, options);
+        let runs = runs.lock().unwrap().clone();
+        Download {
+            result,
+            effects,
+            runs,
+            events,
+        }
+    }
+
+    // The routine entry points of an algorithm as it is placed in RAM
+    struct Routines {
+        erase_all: Option<u64>,
+        erase_sector: u64,
+        program_page: u64,
+    }
+
+    fn routines(target: &Target, index: usize) -> Routines {
+        let flasher = Flasher::new(target, 0, &target.flash_algorithms[index]).expect("flasher");
+        let algorithm = &flasher.flash_algorithm;
+        Routines {
+            erase_all: algorithm.pc_erase_all.map(|pc| pc & !1),
+            erase_sector: algorithm.pc_erase_sector & !1,
+            program_page: algorithm.pc_program_page & !1,
+        }
+    }
+
+    fn runs_at(runs: &[RoutineRun], pc: Option<u64>) -> usize {
+        pc.map_or(0, |pc| runs.iter().filter(|run| run.pc == pc).count())
+    }
+
+    // Erase bars added, and Erase operations started
+    fn erase_bars(events: &[ProgressEvent]) -> (usize, usize) {
+        let added = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    ProgressEvent::AddProgressBar {
+                        operation: ProgressOperation::Erase,
+                        ..
+                    }
+                )
+            })
+            .count();
+        let started = events
+            .iter()
+            .filter(|event| matches!(event, ProgressEvent::Started(ProgressOperation::Erase)))
+            .count();
+        (added, started)
+    }
+
+    // Counts the calls of a debug erase sequence
+    #[derive(Debug, Default)]
+    struct EraseSequence {
+        calls: AtomicUsize,
+        fails: bool,
+    }
+
+    impl DebugEraseSequence for EraseSequence {
+        fn erase_all(&self, _interface: &mut dyn ArmDebugInterface) -> Result<(), ArmError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.fails {
+                true => Err(ArmError::NotImplemented("erase_all")),
+                false => Ok(()),
+            }
+        }
+    }
+
+    // Counts the calls of a host-side flash sequence
+    #[derive(Debug, Default)]
+    struct FlashSequence {
+        erase_alls: AtomicUsize,
+        sector_erases: AtomicUsize,
+        programs: AtomicUsize,
+        chip_only: bool,
+        no_chip_erase: bool,
+    }
+
+    impl DebugFlashSequence for FlashSequence {
+        fn erase_all(&self, _session: &mut Session) -> Result<(), Error> {
+            self.erase_alls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn erase_sector(&self, _session: &mut Session, _address: u64) -> Result<(), Error> {
+            self.sector_erases.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn program(
+            &self,
+            _session: &mut Session,
+            _address: u64,
+            _data: &[u8],
+        ) -> Result<(), Error> {
+            self.programs.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn supports_sector_erase(&self) -> bool {
+            !self.chip_only
+        }
+
+        fn supports_chip_erase(&self) -> bool {
+            !self.no_chip_erase
+        }
+    }
+
+    // The target's default ARM sequence, plus the sequences a row gives it
+    #[derive(Debug, Default)]
+    struct Sequences {
+        erase: Option<Arc<EraseSequence>>,
+        flash: Option<Arc<FlashSequence>>,
+    }
+
+    impl ArmDebugSequence for Sequences {
+        fn debug_erase_sequence(&self) -> Option<Arc<dyn DebugEraseSequence>> {
+            self.erase
+                .clone()
+                .map(|sequence| sequence as Arc<dyn DebugEraseSequence>)
+        }
+
+        fn debug_flash_sequence(&self) -> Option<Arc<dyn DebugFlashSequence>> {
+            self.flash
+                .clone()
+                .map(|sequence| sequence as Arc<dyn DebugFlashSequence>)
+        }
+    }
+
+    fn with_sequences(sequences: Sequences) -> Target {
+        let mut target = two_algorithm_target();
+        target.debug_sequence = DebugSequence::Arm(Arc::new(sequences));
+        target
+    }
+
+    // The first index in `runs` of a run at one of `pcs`
+    fn first_run(runs: &[RoutineRun], pcs: &[Option<u64>]) -> Option<usize> {
+        runs.iter().position(|run| pcs.contains(&Some(run.pc)))
+    }
+
+    #[test]
+    fn a_chip_erase_with_two_algorithms_erases_the_chip_with_the_first_and_the_sectors_of_the_later()
+     {
+        let target = two_algorithm_target();
+        let (a, b) = (routines(&target, 0), routines(&target, 1));
+        let run = download(&target, true);
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert_eq!(run.effects.chip_erased_algorithms, [ALGORITHM]);
+        assert_eq!(runs_at(&run.runs, a.erase_all), 1, "{:x?}", run.runs);
+        assert_eq!(runs_at(&run.runs, b.erase_all), 0, "{:x?}", run.runs);
+        assert_eq!(
+            runs_at(&run.runs, Some(a.erase_sector)),
+            0,
+            "{:x?}",
+            run.runs
+        );
+        // Chip erase, program, sector erase, program
+        let order = [
+            first_run(&run.runs, &[a.erase_all]),
+            first_run(&run.runs, &[Some(a.program_page)]),
+            first_run(&run.runs, &[Some(b.erase_sector)]),
+            first_run(&run.runs, &[Some(b.program_page)]),
+        ];
+        assert!(
+            order.iter().all(Option::is_some) && order.is_sorted(),
+            "{order:?} in {:x?}",
+            run.runs
+        );
+        assert_eq!(erase_bars(&run.events), (2, 2), "{:?}", run.events);
+    }
+
+    #[test]
+    fn a_good_download_with_two_algorithms_reports_the_reset_core_in_full() {
+        let target = two_algorithm_target();
+        let run = download(&target, false);
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        // Each algorithm load resets and halts the one core, and both reset and halt
+        // returned Ok on the fake core, so no reset is left unrecorded
+        let expected = crate::flashing::TargetEffects {
+            cores: vec![crate::flashing::CoreEffects {
+                core: 0,
+                algorithm_loaded: true,
+                reset: true,
+                ran_after_reset: true,
+                unrecorded_reset_possible: false,
+                flash_change_possible: true,
+            }],
+            host_sequence_ran: false,
+            erase_sequence_ran: false,
+            chip_erased_algorithms: Vec::new(),
+        };
+        assert_eq!(run.effects, expected);
+    }
+
+    #[test]
+    fn a_later_algorithm_whose_chip_erase_fails_is_not_asked_to_erase_the_chip() {
+        let target = two_algorithm_target();
+        let (a, b) = (routines(&target, 0), routines(&target, 1));
+        let run = download_failing_at(&target, true, b.erase_all);
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert_eq!(runs_at(&run.runs, b.erase_all), 0, "{:x?}", run.runs);
+        assert_eq!(runs_at(&run.runs, a.erase_all), 1, "{:x?}", run.runs);
+        assert!(
+            runs_at(&run.runs, Some(b.program_page)) > 0,
+            "{:x?}",
+            run.runs
+        );
+    }
+
+    #[test]
+    fn a_chip_with_a_debug_erase_sequence_is_erased_once() {
+        let erase = Arc::new(EraseSequence::default());
+        let target = with_sequences(Sequences {
+            erase: Some(Arc::clone(&erase)),
+            ..Default::default()
+        });
+        let (a, b) = (routines(&target, 0), routines(&target, 1));
+        let run = download(&target, true);
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert_eq!(erase.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(run.effects.chip_erased_algorithms, [ALGORITHM]);
+        let algorithm_erases = runs_at(&run.runs, a.erase_all)
+            + runs_at(&run.runs, b.erase_all)
+            + runs_at(&run.runs, Some(a.erase_sector))
+            + runs_at(&run.runs, Some(b.erase_sector));
+        assert_eq!(algorithm_erases, 0, "{:x?}", run.runs);
+        assert!(
+            runs_at(&run.runs, Some(b.program_page)) > 0,
+            "{:x?}",
+            run.runs
+        );
+        assert_eq!(erase_bars(&run.events), (1, 1), "{:?}", run.events);
+    }
+
+    #[test]
+    fn a_host_sequence_download_erases_the_chip_once() {
+        let flash = Arc::new(FlashSequence::default());
+        let target = with_sequences(Sequences {
+            flash: Some(Arc::clone(&flash)),
+            ..Default::default()
+        });
+        let run = download(&target, true);
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert_eq!(flash.erase_alls.load(Ordering::SeqCst), 1);
+        assert_eq!(flash.sector_erases.load(Ordering::SeqCst), 0);
+        assert!(flash.programs.load(Ordering::SeqCst) > 0);
+        assert_eq!(
+            run.effects.chip_erased_algorithms.len(),
+            1,
+            "{:?}",
+            run.effects
+        );
+        assert_eq!(erase_bars(&run.events), (1, 1), "{:?}", run.events);
+    }
+
+    #[test]
+    fn a_chip_erase_that_one_algorithm_cannot_run_falls_back_to_sector_erase() {
+        let mut target = two_algorithm_target();
+        target.flash_algorithms[1].pc_erase_all = None;
+        let (a, b) = (routines(&target, 0), routines(&target, 1));
+        let run = download(&target, true);
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert_eq!(runs_at(&run.runs, a.erase_all), 0, "{:x?}", run.runs);
+        assert!(
+            run.effects.chip_erased_algorithms.is_empty(),
+            "{:?}",
+            run.effects
+        );
+        assert!(
+            runs_at(&run.runs, Some(a.erase_sector)) > 0,
+            "{:x?}",
+            run.runs
+        );
+        assert!(
+            runs_at(&run.runs, Some(b.erase_sector)) > 0,
+            "{:x?}",
+            run.runs
+        );
+    }
+
+    #[test]
+    fn a_sequence_that_cannot_erase_sectors_erases_the_chip_once_unasked() {
+        let flash = Arc::new(FlashSequence {
+            chip_only: true,
+            ..Default::default()
+        });
+        let target = with_sequences(Sequences {
+            flash: Some(Arc::clone(&flash)),
+            ..Default::default()
+        });
+        let run = download(&target, false);
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert_eq!(flash.erase_alls.load(Ordering::SeqCst), 1);
+        assert_eq!(flash.sector_erases.load(Ordering::SeqCst), 0);
+        assert!(flash.programs.load(Ordering::SeqCst) > 0);
+        assert_eq!(erase_bars(&run.events), (1, 1), "{:?}", run.events);
+    }
+
+    #[test]
+    fn a_failing_chip_erase_stops_the_download_before_any_program() {
+        let erase = Arc::new(EraseSequence {
+            fails: true,
+            ..Default::default()
+        });
+        let target = with_sequences(Sequences {
+            erase: Some(Arc::clone(&erase)),
+            ..Default::default()
+        });
+        let (a, b) = (routines(&target, 0), routines(&target, 1));
+        let run = download(&target, true);
+        assert!(
+            matches!(run.result, Err(FlashError::ChipEraseFailed { .. })),
+            "{:?}",
+            run.result
+        );
+        assert_eq!(erase.calls.load(Ordering::SeqCst), 1);
+        let programs =
+            runs_at(&run.runs, Some(a.program_page)) + runs_at(&run.runs, Some(b.program_page));
+        assert_eq!(programs, 0, "{:x?}", run.runs);
+        assert_eq!(run.effects.chip_erased_algorithms, [ALGORITHM]);
+    }
+
+    // A session on the fake core whose flash reads as zeros, and the routines it runs
+    fn attach(target: &Target) -> (Session, RoutineRuns) {
+        let (probe, _, runs) = FakeProbe::with_mocked_core_running_routines();
+        let session = Probe::from_specific_probe(Box::new(probe))
+            .attach(target.clone(), Permissions::default())
+            .expect("attach fake probe");
+        (session, runs)
+    }
+
+    // A loader with one page of `byte` at the start of the first flash region
+    fn one_page(session: &Session, byte: u8) -> crate::flashing::FlashLoader {
+        let mut loader = session.target().flash_loader();
+        loader.add_data(0, &[byte; PAGE]).unwrap();
+        loader
+    }
+
+    // Runs of the erase and program routines of an algorithm
+    fn flash_routines(runs: &RoutineRuns, routines: &Routines) -> usize {
+        let runs = runs.lock().unwrap();
+        runs_at(&runs, routines.erase_all)
+            + runs_at(&runs, Some(routines.erase_sector))
+            + runs_at(&runs, Some(routines.program_page))
+    }
+
+    #[test]
+    fn a_verify_reports_an_algorithm_only_when_it_ran_one() {
+        let reads = two_algorithm_target();
+        let mut calls = reads.clone();
+        let algorithm = &mut calls.flash_algorithms[0];
+        algorithm.pc_verify = algorithm.pc_init.map(|pc| pc + ENTRY_SHIFT_B);
+        let verify = Flasher::new(&calls, 0, &calls.flash_algorithms[0])
+            .expect("flasher")
+            .flash_algorithm
+            .pc_verify
+            .map(|pc| pc & !1);
+        assert!(verify.is_some());
+
+        // The mocked flash reads as zeros, and the mocked `Verify` routine finds a mismatch
+        for (target, byte, matches, verify_runs) in [
+            (&reads, 0, true, 0),
+            (&reads, 0x55, false, 0),
+            (&calls, 0, false, 1),
+        ] {
+            let (mut session, runs) = attach(target);
+            let loader = one_page(&session, byte);
+            let (result, effects) =
+                loader.verify_reporting(&mut session, &mut FlashProgress::empty());
+            match matches {
+                true => assert!(result.is_ok(), "{result:?}"),
+                false => assert!(matches!(result, Err(FlashError::Verify)), "{result:?}"),
+            }
+            assert_eq!(runs_at(&runs.lock().unwrap(), verify), verify_runs);
+            assert_eq!(flash_routines(&runs, &routines(target, 0)), 0);
+            let mut expected = TargetEffects::default();
+            if verify_runs > 0 {
+                let core = expected.core_mut(0);
+                core.algorithm_loaded = true;
+                core.reset = true;
+                core.ran_after_reset = true;
+            }
+            assert_eq!(effects, expected);
+        }
+    }
+
+    #[test]
+    fn an_erase_of_all_flash_names_each_algorithm_that_erased_its_part() {
+        let target = two_algorithm_target();
+        let (a, b) = (routines(&target, 0), routines(&target, 1));
+        let (mut session, runs) = attach(&target);
+        let (result, effects) = crate::flashing::erase_all_reporting(
+            &mut session,
+            &mut FlashProgress::empty(),
+            Default::default(),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(effects.chip_erased_algorithms, [ALGORITHM, "region_b"]);
+        assert!(!effects.erase_sequence_ran);
+        assert!(effects.flash_change_possible());
+        let runs = runs.lock().unwrap();
+        assert_eq!(runs_at(&runs, a.erase_all), 1, "{runs:x?}");
+        assert_eq!(runs_at(&runs, b.erase_all), 1, "{runs:x?}");
+    }
+
+    #[test]
+    fn an_erase_of_all_flash_by_the_debug_sequence_runs_it_once_and_says_so() {
+        for fails in [false, true] {
+            let erase = Arc::new(EraseSequence {
+                fails,
+                ..Default::default()
+            });
+            let target = with_sequences(Sequences {
+                erase: Some(Arc::clone(&erase)),
+                ..Default::default()
+            });
+            let (mut session, _) = attach(&target);
+            let (result, effects) = crate::flashing::erase_all_reporting(
+                &mut session,
+                &mut FlashProgress::empty(),
+                Default::default(),
+            );
+            assert_eq!(result.is_err(), fails, "{result:?}");
+            assert_eq!(erase.calls.load(Ordering::SeqCst), 1);
+            assert!(effects.erase_sequence_ran);
+            assert!(effects.flash_change_possible());
+            assert_eq!(effects.chip_erased_algorithms, [ALGORITHM]);
+        }
+    }
+
+    #[test]
+    fn a_preverified_download_of_an_image_the_flash_holds_changes_no_flash() {
+        let target = two_algorithm_target();
+        let a = routines(&target, 0);
+        for (byte, held) in [(0, true), (0x55, false)] {
+            let (mut session, runs) = attach(&target);
+            let loader = one_page(&session, byte);
+            let options = DownloadOptions {
+                preverify: true,
+                ..DownloadOptions::default()
+            };
+            let (result, effects) = loader.commit_reporting(&mut session, options);
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(effects.flash_change_possible(), !held, "{effects:?}");
+            assert_eq!(flash_routines(&runs, &a) == 0, held, "{runs:x?}");
+        }
+    }
+
+    #[test]
+    fn a_preverified_download_by_a_chip_only_sequence_skips_the_erase_only_when_the_image_is_held()
+    {
+        for (byte, held) in [(0, true), (0x55, false)] {
+            let flash = Arc::new(FlashSequence {
+                chip_only: true,
+                ..Default::default()
+            });
+            let target = with_sequences(Sequences {
+                flash: Some(Arc::clone(&flash)),
+                ..Default::default()
+            });
+            let (mut session, _) = attach(&target);
+            let loader = one_page(&session, byte);
+            let options = DownloadOptions {
+                preverify: true,
+                ..DownloadOptions::default()
+            };
+            let (result, effects) = loader.commit_reporting(&mut session, options);
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(flash.erase_alls.load(Ordering::SeqCst), usize::from(!held));
+            assert_eq!(flash.programs.load(Ordering::SeqCst) == 0, held);
+            // The compare itself starts the sequence
+            assert!(effects.host_sequence_ran);
+            assert_eq!(effects.erase_sequence_ran, !held, "{effects:?}");
+        }
+    }
+
+    // A part that erases while it programs supports neither erase
+    #[test]
+    fn a_sequence_that_supports_no_erase_gets_no_chip_erase() {
+        let flash = Arc::new(FlashSequence {
+            chip_only: true,
+            no_chip_erase: true,
+            ..Default::default()
+        });
+        let target = with_sequences(Sequences {
+            flash: Some(Arc::clone(&flash)),
+            ..Default::default()
+        });
+        let run = download(&target, false);
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert_eq!(flash.erase_alls.load(Ordering::SeqCst), 0);
+        assert!(flash.programs.load(Ordering::SeqCst) > 0);
+        assert!(!run.effects.erase_sequence_ran, "{:?}", run.effects);
+    }
+
+    #[test]
+    fn a_range_erase_with_restore_programs_the_kept_bytes_after_the_erase() {
+        let target = two_algorithm_target();
+        let a = routines(&target, 0);
+        for restore in [false, true] {
+            let (mut session, runs) = attach(&target);
+            let options = crate::flashing::EraseOptions {
+                restore,
+                ..Default::default()
+            };
+            let (result, effects) = crate::flashing::erase_reporting(
+                &mut session,
+                &mut FlashProgress::empty(),
+                0,
+                PAGE as u64 / 2,
+                options,
+            );
+            assert!(result.is_ok(), "{result:?}");
+            assert!(effects.flash_change_possible());
+            let runs = runs.lock().unwrap();
+            assert_eq!(runs_at(&runs, Some(a.erase_sector)), 1, "{runs:x?}");
+            let (erased, programmed) = (
+                first_run(&runs, &[Some(a.erase_sector)]),
+                first_run(&runs, &[Some(a.program_page)]),
+            );
+            assert_eq!(programmed.is_some(), restore, "{runs:x?}");
+            assert!(!restore || erased < programmed, "{runs:x?}");
+        }
+    }
+
+    #[test]
+    fn a_first_flash_routine_that_fails_is_reported_as_a_possible_flash_change() {
+        let target = two_algorithm_target();
+        let a = routines(&target, 0);
+        for (skip_erase, do_chip_erase, failing) in [
+            (true, false, Some(a.program_page)),
+            (false, true, a.erase_all),
+        ] {
+            let pc = failing.expect("the algorithm has the routine");
+            let (probe, _, runs) = FakeProbe::with_mocked_core_failing_routine_at(pc);
+            let mut session = Probe::from_specific_probe(Box::new(probe))
+                .attach(target.clone(), Permissions::default())
+                .expect("attach fake probe");
+            let loader = one_page(&session, 0x55);
+            let options = DownloadOptions {
+                skip_erase,
+                do_chip_erase,
+                ..DownloadOptions::default()
+            };
+            let (result, effects) = loader.commit_reporting(&mut session, options);
+            assert!(result.is_err(), "the routine at {pc:#x} fails");
+            assert_eq!(flash_routines(&runs, &a), 1, "no other flash routine ran");
+            assert!(effects.flash_change_possible(), "{effects:?}");
+        }
     }
 }
