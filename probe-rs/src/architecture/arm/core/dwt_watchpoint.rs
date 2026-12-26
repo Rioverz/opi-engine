@@ -103,6 +103,11 @@ impl Table {
         self.rows.iter().any(|row| row.unit == unit)
     }
 
+    /// Whether the session set no watchpoint.
+    pub(super) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
     /// The addresses of the rows whose comparator matched at the last halt.
     pub(super) fn matched(&self) -> Vec<u64> {
         self.matched.clone()
@@ -350,6 +355,33 @@ fn largest_length(memory: &mut dyn ArmMemoryInterface, unit: usize) -> Option<u3
         Err(error) => {
             tracing::debug!("The MASK access failed: {error}");
             None
+        }
+    }
+}
+
+/// Writes every row to its comparator again, after a reset that may have
+/// cleared the DWT. Reads and writes nothing when there is no row, so
+/// TRCENA stays as it is. It never fails: a row it cannot write is logged
+/// and marked not taken, so the next equal [`set`] writes it again.
+pub(super) fn write_back(memory: &mut dyn ArmMemoryInterface, table: &mut Table) {
+    if table.rows.is_empty() {
+        return;
+    }
+    if let Err(error) = enable_dwt(memory) {
+        tracing::warn!("Watchpoints not written back: {error}");
+        for row in &mut table.rows {
+            row.taken = false;
+        }
+        return;
+    }
+    for row in &mut table.rows {
+        let registers = watchpoint_registers(row.address, row.len, row.access);
+        match write(memory, row.unit, registers) {
+            Ok(()) => row.taken = true,
+            Err(error) => {
+                tracing::warn!("Watchpoint {:#010x} not written back: {error}", row.address);
+                row.taken = false;
+            }
         }
     }
 }
@@ -691,9 +723,115 @@ mod tests {
         table.forget_matched();
         assert!(table.matched().is_empty());
     }
+
+    #[test]
+    fn a_write_back_sets_trcena_again_and_writes_every_row() {
+        let mut probe = MockProbe::new(0);
+        expect_first_set(&mut probe);
+        // A reset cleared TRCENA
+        probe.expected_read(DEMCR, 0);
+        probe.expected_write(DEMCR, TRCENA);
+        expect_set(&mut probe, 0, ADDRESS, WRITE);
+        let mut table = Table::default();
+        set_write(&mut probe, &mut table, ADDRESS);
+
+        write_back(&mut probe, &mut table);
+    }
+
+    #[test]
+    fn a_row_the_write_back_cannot_write_does_not_stop_the_next() {
+        let mut probe = MockProbe::new(0);
+        expect_first_set(&mut probe);
+        expect_second_set(&mut probe);
+        probe.expected_read(DEMCR, TRCENA);
+        // Row 0 stops at its COMP write and stays off
+        probe.expected_write(function(0), 0);
+        probe.expected_error(comp(0), false, ArmError::Timeout);
+        expect_set(&mut probe, 1, SECOND, WRITE);
+        let mut table = Table::default();
+        set_write(&mut probe, &mut table, ADDRESS);
+        set_write(&mut probe, &mut table, SECOND);
+
+        write_back(&mut probe, &mut table);
+    }
+
+    #[test]
+    fn a_failed_demcr_read_writes_no_row_back() {
+        let mut probe = MockProbe::new(0);
+        expect_first_set(&mut probe);
+        probe.expected_error(DEMCR, true, ArmError::Timeout);
+        let mut table = Table::default();
+        set_write(&mut probe, &mut table, ADDRESS);
+
+        write_back(&mut probe, &mut table);
+    }
     // Row `index` as (unit, address, len, access, taken)
     fn row(table: &Table, index: usize) -> (usize, u32, u32, WatchpointAccess, bool) {
         let row = table.rows[index];
         (row.unit, row.address, row.len, row.access, row.taken)
+    }
+
+    #[test]
+    fn a_row_the_write_back_cannot_write_is_not_taken_and_the_same_set_writes_it() {
+        let mut probe = MockProbe::new(0);
+        expect_first_set(&mut probe);
+        expect_second_set(&mut probe);
+        probe.expected_read(DEMCR, TRCENA);
+        // Row 0 stops at its COMP write, row 1 is written
+        probe.expected_write(function(0), 0);
+        probe.expected_error(comp(0), false, ArmError::Timeout);
+        expect_set(&mut probe, 1, SECOND, WRITE);
+        // The same set of row 0 writes its comparator whole, TRCENA first
+        probe.expected_read(DEMCR, TRCENA);
+        expect_set(&mut probe, 0, ADDRESS, WRITE);
+        let mut table = Table::default();
+        set_write(&mut probe, &mut table, ADDRESS);
+        set_write(&mut probe, &mut table, SECOND);
+
+        write_back(&mut probe, &mut table);
+        assert_eq!(
+            row(&table, 0),
+            (0, ADDRESS, WORD, WatchpointAccess::Write, false)
+        );
+        assert_eq!(
+            row(&table, 1),
+            (1, SECOND, WORD, WatchpointAccess::Write, true)
+        );
+        set_write(&mut probe, &mut table, ADDRESS);
+        assert_eq!(
+            row(&table, 0),
+            (0, ADDRESS, WORD, WatchpointAccess::Write, true)
+        );
+        // Taken again: the next same set makes no access
+        set_write(&mut probe, &mut table, ADDRESS);
+    }
+
+    #[test]
+    fn a_failed_trcena_read_in_the_write_back_leaves_every_row_not_taken() {
+        let mut probe = MockProbe::new(0);
+        expect_first_set(&mut probe);
+        expect_second_set(&mut probe);
+        probe.expected_error(DEMCR, true, ArmError::Timeout);
+        // Each same set then writes its comparator whole, TRCENA first
+        probe.expected_read(DEMCR, TRCENA);
+        expect_set(&mut probe, 0, ADDRESS, WRITE);
+        probe.expected_read(DEMCR, TRCENA);
+        expect_set(&mut probe, 1, SECOND, WRITE);
+        let mut table = Table::default();
+        set_write(&mut probe, &mut table, ADDRESS);
+        set_write(&mut probe, &mut table, SECOND);
+
+        write_back(&mut probe, &mut table);
+        assert_eq!(
+            row(&table, 0),
+            (0, ADDRESS, WORD, WatchpointAccess::Write, false)
+        );
+        assert_eq!(
+            row(&table, 1),
+            (1, SECOND, WORD, WatchpointAccess::Write, false)
+        );
+        set_write(&mut probe, &mut table, ADDRESS);
+        set_write(&mut probe, &mut table, SECOND);
+        assert!(table.rows.iter().all(|row| row.taken));
     }
 }

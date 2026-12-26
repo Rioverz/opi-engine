@@ -1001,7 +1001,7 @@ impl CoreDriver for Armv7m<'_> {
         self.set_core_status(CoreStatus::Unknown);
         self.state.hw_breakpoints_enabled = false;
         // The reset can clear DEMCR.
-        self.state.try_restore_vector_catches(&mut *self.memory);
+        self.state.try_restore_after_reset(&mut *self.memory);
         Ok(())
     }
 
@@ -1045,7 +1045,7 @@ impl CoreDriver for Armv7m<'_> {
         }
 
         self.reset_catch_clear()?;
-        self.state.restore_vector_catches(&mut *self.memory)?;
+        self.state.restore_after_reset(&mut *self.memory)?;
 
         // try to read the program counter
         let pc_value = self.read_core_reg(self.program_counter().into())?;
@@ -1751,6 +1751,28 @@ mod tests {
 
         assert_eq!(core.status().unwrap(), CoreStatus::Running);
         assert!(core.matched_hw_watchpoints().is_empty());
+    }
+
+    #[test]
+    fn a_reset_of_the_debug_logic_writes_the_watchpoints_back_with_no_vector_catch() {
+        let mut probe = MockProbe::new(0);
+        expect_one_watchpoint(&mut probe);
+        // C_DEBUGEN clear: the debug logic was reset
+        probe.expected_read(Dhcsr::get_mmio_address(), 0);
+        // The rows first: the reset cleared TRCENA too
+        probe.expected_read(DEMCR, 0);
+        probe.expected_write(DEMCR, TRCENA);
+        expect_set(&mut probe, 0, ADDRESS, WRITE);
+        // Then C_DEBUGEN, last
+        probe.expected_read(Dhcsr::get_mmio_address(), 0);
+        probe.expected_write(Dhcsr::get_mmio_address(), DHCSR_KEY | C_DEBUGEN);
+        let mut state = CortexMState::new();
+        let mut common = CommonCoreState::new(0);
+        let mut core = armv7m(probe, &mut state, &mut common);
+        core.set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
+            .unwrap();
+
+        assert_eq!(core.status().unwrap(), CoreStatus::Running);
     }
 
     #[cfg(feature = "builtin-targets")]

@@ -383,7 +383,7 @@ impl CoreDriver for Armv8m<'_> {
         self.set_core_status(CoreStatus::Unknown);
         self.state.hw_breakpoints_enabled = false;
         // The reset can clear DEMCR.
-        self.state.try_restore_vector_catches(&mut *self.memory);
+        self.state.try_restore_after_reset(&mut *self.memory);
         Ok(())
     }
 
@@ -427,7 +427,7 @@ impl CoreDriver for Armv8m<'_> {
         }
 
         self.reset_catch_clear()?;
-        self.state.restore_vector_catches(&mut *self.memory)?;
+        self.state.restore_after_reset(&mut *self.memory)?;
 
         // try to read the program counter
         let pc_value = self.read_core_reg(self.program_counter().into())?;
