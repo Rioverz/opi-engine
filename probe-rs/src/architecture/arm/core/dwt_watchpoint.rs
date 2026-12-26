@@ -386,9 +386,28 @@ pub(super) fn write_back(memory: &mut dyn ArmMemoryInterface, table: &mut Table)
     }
 }
 
+/// Disables the comparator of every row, so code the user did not ask to
+/// watch runs without it. The rows stay, for [`write_back`]. Returns
+/// whether there was a row. It never fails: a failed write is logged.
+pub(super) fn turn_off(memory: &mut dyn ArmMemoryInterface, table: &Table) -> bool {
+    if table.rows.is_empty() {
+        return false;
+    }
+    for row in &table.rows {
+        let function = comparator_register::<Function>(row.unit);
+        if let Err(error) = memory.write_word_32(function, FUNCTION_DISABLED) {
+            tracing::warn!("Watchpoint {:#010x} not turned off: {error}", row.address);
+        }
+    }
+    if let Err(error) = memory.flush() {
+        tracing::warn!("Watchpoints not turned off: {error}");
+    }
+    true
+}
+
 /// Armv6-M and Armv7-M test fixtures, with the addresses as literals.
 #[cfg(test)]
-pub(super) mod test_support {
+pub(crate) mod test_support {
     use crate::architecture::arm::core::mock::MockProbe;
 
     // ARMv6-M ARM (DDI 0419E) and ARMv7-M ARM (DDI 0403E.e) C1.6.5 and C1.8
@@ -426,6 +445,23 @@ pub(super) mod test_support {
         crate::config::Registry::from_builtin_families()
             .get_target_by_name(name)
             .unwrap()
+    }
+
+    // An Armv7-M core whose attach already ran, so it makes no access
+    #[cfg(feature = "builtin-targets")]
+    pub(crate) fn attached_armv7m<'a>(
+        probe: MockProbe,
+        state: &'a mut crate::architecture::arm::core::CortexMState,
+        common: &'a mut crate::core::CommonCoreState,
+    ) -> crate::architecture::arm::core::armv7m::Armv7m<'a> {
+        state.initialize();
+        crate::architecture::arm::core::armv7m::Armv7m::new(
+            Box::new(probe),
+            state,
+            common,
+            crate::architecture::arm::sequences::DefaultArmSequence::create(),
+        )
+        .unwrap()
     }
 }
 
@@ -722,6 +758,66 @@ mod tests {
 
         table.forget_matched();
         assert!(table.matched().is_empty());
+    }
+
+    #[test]
+    fn a_turned_off_row_is_kept_and_written_back_whole_at_each_write_back() {
+        let mut probe = MockProbe::new(0);
+        expect_first_set(&mut probe);
+        expect_second_set(&mut probe);
+        // Turn off: FUNCTION 0 to each row, the rows stay
+        probe.expected_write(function(0), 0);
+        probe.expected_write(function(1), 0);
+        // Each write-back: TRCENA, then each row whole, FUNCTION last
+        for _ in 0..2 {
+            probe.expected_read(DEMCR, TRCENA);
+            expect_set(&mut probe, 0, ADDRESS, WRITE);
+            expect_set(&mut probe, 1, SECOND, WRITE);
+        }
+        let mut table = Table::default();
+        set_write(&mut probe, &mut table, ADDRESS);
+        set_write(&mut probe, &mut table, SECOND);
+
+        assert!(turn_off(&mut probe, &table));
+        assert!(!table.is_empty());
+        write_back(&mut probe, &mut table);
+        write_back(&mut probe, &mut table);
+    }
+
+    #[test]
+    fn with_no_row_turn_off_and_write_back_make_no_access() {
+        let mut probe = MockProbe::new(0);
+        let mut table = Table::default();
+
+        assert!(!turn_off(&mut probe, &table));
+        write_back(&mut probe, &mut table);
+    }
+
+    #[test]
+    fn the_same_watchpoint_on_a_turned_off_row_answers_ok_with_no_access() {
+        let mut probe = MockProbe::new(0);
+        expect_first_set(&mut probe);
+        probe.expected_write(function(0), 0);
+        let mut table = Table::default();
+        set_write(&mut probe, &mut table, ADDRESS);
+        turn_off(&mut probe, &table);
+
+        // Only a write-back or a clear and set writes it again
+        set_write(&mut probe, &mut table, ADDRESS);
+    }
+
+    #[test]
+    fn a_failed_turn_off_write_does_not_stop_the_next_row() {
+        let mut probe = MockProbe::new(0);
+        expect_first_set(&mut probe);
+        expect_second_set(&mut probe);
+        probe.expected_error(function(0), false, ArmError::Timeout);
+        probe.expected_write(function(1), 0);
+        let mut table = Table::default();
+        set_write(&mut probe, &mut table, ADDRESS);
+        set_write(&mut probe, &mut table, SECOND);
+
+        assert!(turn_off(&mut probe, &table));
     }
 
     #[test]

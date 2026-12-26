@@ -1028,6 +1028,14 @@ impl CoreDriver for Armv6m<'_> {
         self.state.watchpoints.matched()
     }
 
+    fn turn_off_hw_watchpoints(&mut self) -> bool {
+        dwt_watchpoint::turn_off(&mut *self.memory, &self.state.watchpoints)
+    }
+
+    fn write_back_hw_watchpoints(&mut self) {
+        dwt_watchpoint::write_back(&mut *self.memory, &mut self.state.watchpoints)
+    }
+
     fn hw_breakpoints_enabled(&self) -> bool {
         self.state.hw_breakpoints_enabled
     }
