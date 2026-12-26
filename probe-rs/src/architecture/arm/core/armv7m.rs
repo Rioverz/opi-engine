@@ -6,7 +6,7 @@ use super::{
         Mvfr0, SLEEPING_HALT_TIMEOUT, clear_dfsr_if_set, clear_step_before_reset, exit_halt,
         read_debug_status,
     },
-    dwt_watchpoint::{self, watchpoint_registers},
+    dwt_watchpoint,
     registers::cortex_m::{
         CORTEX_M_CORE_REGISTERS, CORTEX_M_WITH_FP_CORE_REGISTERS, FP, PC, RA, SP,
     },
@@ -1214,33 +1214,35 @@ impl CoreDriver for Armv7m<'_> {
     }
 
     fn available_watchpoint_units(&mut self) -> Result<u32, Error> {
-        dwt_watchpoint::enable_dwt(&mut *self.memory)?;
-        dwt_watchpoint::units(&mut *self.memory)
-    }
-
-    fn hw_watchpoints(&mut self) -> Result<Vec<Option<u64>>, Error> {
-        let units = self.available_watchpoint_units()?;
-        dwt_watchpoint::in_use(&mut *self.memory, units)
+        dwt_watchpoint::units(&mut *self.memory, &mut self.state.watchpoints)
     }
 
     fn set_hw_watchpoint(
         &mut self,
-        unit_index: usize,
         addr: u64,
+        len: u32,
         access: WatchpointAccess,
     ) -> Result<(), Error> {
-        let registers = watchpoint_registers(valid_32bit_address(addr)?, access)?;
-        dwt_watchpoint::enable_dwt(&mut *self.memory)?;
-        dwt_watchpoint::write(&mut *self.memory, unit_index, registers)
+        let address = valid_32bit_address(addr)?;
+        dwt_watchpoint::set(
+            &mut *self.memory,
+            &mut self.state.watchpoints,
+            address,
+            len,
+            access,
+        )
     }
 
-    fn clear_hw_watchpoint(&mut self, unit_index: usize) -> Result<(), Error> {
-        dwt_watchpoint::clear(&mut *self.memory, unit_index)
+    fn clear_hw_watchpoint(&mut self, addr: u64) -> Result<(), Error> {
+        dwt_watchpoint::clear(&mut *self.memory, &mut self.state.watchpoints, addr)
     }
 
     fn clear_all_hw_watchpoints(&mut self) -> Result<(), Error> {
-        let units = self.available_watchpoint_units()?;
-        dwt_watchpoint::clear_all(&mut *self.memory, units)
+        dwt_watchpoint::clear_all(&mut *self.memory, &mut self.state.watchpoints)
+    }
+
+    fn wipe_hw_watchpoints(&mut self) -> Result<(), Error> {
+        dwt_watchpoint::wipe(&mut *self.memory, &mut self.state.watchpoints)
     }
 
     fn hw_breakpoints_enabled(&self) -> bool {
@@ -1326,7 +1328,7 @@ mod tests {
     };
     use crate::{
         architecture::arm::core::dwt_watchpoint::test_support::{
-            ADDRESS, DEMCR, DWT_CTRL, comp, expect_set, function,
+            ADDRESS, DEMCR, DWT_CTRL, WORD, expect_set, function,
         },
         architecture::arm::core::mock::MockProbe,
         architecture::arm::sequences::DefaultArmSequence,
@@ -1345,6 +1347,13 @@ mod tests {
     const MATCHED_ONLY: u32 = 1 << 24;
     #[cfg(feature = "builtin-targets")]
     const TARGET: &str = "STM32H743VI";
+    // DHCSR C_DEBUGEN and S_HALT, DFSR HALTED and DWTTRAP: DDI 0403E.e C1.6.2 and C1.6.1
+    const C_DEBUGEN: u32 = 1 << 0;
+    const S_HALT: u32 = 1 << 17;
+    const DHCSR_KEY: u32 = 0xA05F << 16;
+    const DFSR_HALTED: u32 = 1 << 0;
+    const DFSR_DWTTRAP: u32 = 1 << 2;
+    const WRITE: u32 = 0b0110;
 
     fn fp_comp(unit: u64) -> u64 {
         0xE000_2008 + 4 * unit
@@ -1364,16 +1373,10 @@ mod tests {
         probe.expected_read(DEMCR, TRCENA);
     }
 
-    // Reads of the unit list, COMP only for a unit in use
-    fn expect_units(probe: &mut MockProbe, ctrl: u32, units: &[(u32, u32)]) {
+    // The first count: DEMCR (TRCENA set, so not written) and NUMCOMP
+    fn expect_units(probe: &mut MockProbe, ctrl: u32) {
         expect_trcena_set(probe);
         probe.expected_read(DWT_CTRL, ctrl);
-        for (unit, &(function_value, comp_value)) in units.iter().enumerate() {
-            probe.expected_read(function(unit as u64), function_value);
-            if function_value & 0b1111 != 0 {
-                probe.expected_read(comp(unit as u64), comp_value);
-            }
-        }
     }
 
     #[test]
@@ -1410,6 +1413,20 @@ mod tests {
     }
 
     #[test]
+    fn watchpoint_count_is_read_once() {
+        let mut probe = MockProbe::new(0);
+        expect_units(&mut probe, FOUR_COMPARATORS);
+        // The second count reads DEMCR for TRCENA only, not DWT_CTRL again
+        expect_trcena_set(&mut probe);
+        let mut state = CortexMState::new();
+        let mut common = CommonCoreState::new(0);
+        let mut core = armv7m(probe, &mut state, &mut common);
+
+        assert_eq!(core.available_watchpoint_units().unwrap(), 4);
+        assert_eq!(core.available_watchpoint_units().unwrap(), 4);
+    }
+
+    #[test]
     fn watchpoint_set_writes_function_0_comp_mask_then_the_access_code() {
         let accesses = [
             (WatchpointAccess::Read, 0b0101),
@@ -1417,25 +1434,28 @@ mod tests {
             (WatchpointAccess::ReadWrite, 0b0111),
         ];
         for (access, code) in accesses {
-            // With TRCENA clear DEMCR is written with it first
+            // With TRCENA clear DEMCR is written with it first, and it stays on
             let mut probe = MockProbe::new(0);
             probe.expected_read(DEMCR, 0);
             probe.expected_write(DEMCR, TRCENA);
-            expect_set(&mut probe, 2, ADDRESS, code);
+            probe.expected_read(DWT_CTRL, FOUR_COMPARATORS);
+            probe.expected_read(function(0), 0);
+            expect_set(&mut probe, 0, ADDRESS, code);
             let mut state = CortexMState::new();
             let mut common = CommonCoreState::new(0);
             armv7m(probe, &mut state, &mut common)
-                .set_hw_watchpoint(2, ADDRESS.into(), access)
+                .set_hw_watchpoint(ADDRESS.into(), WORD, access)
                 .unwrap();
 
             // With TRCENA set DEMCR is only read
             let mut probe = MockProbe::new(0);
-            expect_trcena_set(&mut probe);
-            expect_set(&mut probe, 3, ADDRESS, code);
+            expect_units(&mut probe, FOUR_COMPARATORS);
+            probe.expected_read(function(0), 0);
+            expect_set(&mut probe, 0, ADDRESS, code);
             let mut state = CortexMState::new();
             let mut common = CommonCoreState::new(0);
             armv7m(probe, &mut state, &mut common)
-                .set_hw_watchpoint(3, ADDRESS.into(), access)
+                .set_hw_watchpoint(ADDRESS.into(), WORD, access)
                 .unwrap();
         }
     }
@@ -1443,37 +1463,42 @@ mod tests {
     #[test]
     fn watchpoint_clear_writes_function_0() {
         let mut probe = MockProbe::new(0);
-        probe.expected_write(function(3), 0);
+        expect_units(&mut probe, FOUR_COMPARATORS);
+        probe.expected_read(function(0), WRITE);
+        probe.expected_read(function(1), 0);
+        expect_set(&mut probe, 1, ADDRESS, WRITE);
+        // TRCENA first, then FUNCTION 0 to its unit only
+        expect_trcena_set(&mut probe);
+        probe.expected_write(function(1), 0);
         let mut state = CortexMState::new();
         let mut common = CommonCoreState::new(0);
-
-        armv7m(probe, &mut state, &mut common)
-            .clear_hw_watchpoint(3)
+        let mut core = armv7m(probe, &mut state, &mut common);
+        core.set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
             .unwrap();
+
+        core.clear_hw_watchpoint(ADDRESS.into()).unwrap();
+        // The row is gone, so a second clear is refused with no access
+        let refused = core.clear_hw_watchpoint(ADDRESS.into()).unwrap_err();
+        assert!(matches!(
+            refused,
+            Error::WatchpointOperation(WatchpointError::NotFound(_))
+        ));
     }
 
     #[test]
     fn watchpoint_unit_is_in_use_by_function_bits_3_to_0() {
         let mut probe = MockProbe::new(0);
-        expect_units(
-            &mut probe,
-            FOUR_COMPARATORS,
-            &[
-                (TRACE_DATA_VALUE, ADDRESS),
-                (0, 0),
-                (MATCHED_ONLY, 0),
-                (0b0110, 0x2000_0200),
-            ],
-        );
+        expect_units(&mut probe, FOUR_COMPARATORS);
+        // In use: FUNCTION[3:0] not 0. Free: MATCHED alone
+        probe.expected_read(function(0), TRACE_DATA_VALUE);
+        probe.expected_read(function(1), MATCHED_ONLY);
+        expect_set(&mut probe, 1, ADDRESS, WRITE);
         let mut state = CortexMState::new();
         let mut common = CommonCoreState::new(0);
 
-        assert_eq!(
-            armv7m(probe, &mut state, &mut common)
-                .hw_watchpoints()
-                .unwrap(),
-            vec![Some(ADDRESS.into()), None, None, Some(0x2000_0200)]
-        );
+        armv7m(probe, &mut state, &mut common)
+            .set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
+            .unwrap();
     }
 
     #[test]
@@ -1483,52 +1508,67 @@ mod tests {
         let mut common = CommonCoreState::new(0);
 
         let refused = armv7m(probe, &mut state, &mut common)
-            .set_hw_watchpoint(0, 0x2000_0102, WatchpointAccess::Write)
+            .set_hw_watchpoint(0x2000_0102, WORD, WatchpointAccess::Write)
             .unwrap_err();
+        // No wipe ran, so the refusal says the largest length was not read
         assert!(matches!(
             refused,
-            Error::WatchpointOperation(WatchpointError::NotWordAligned(0x2000_0102))
+            Error::WatchpointOperation(WatchpointError::WatchpointLengthUnread { len: WORD })
         ));
     }
 
     #[test]
-    fn watchpoint_all_four_units_in_use_are_reported() {
+    fn watchpoint_all_four_units_in_use_by_others_are_never_taken() {
         let mut probe = MockProbe::new(0);
-        let units = [
-            (0b0101, 0x2000_0000),
-            (0b0110, 0x2000_0004),
-            (0b0111, 0x2000_0008),
-            (TRACE_DATA_VALUE, 0x2000_000C),
-        ];
-        expect_units(&mut probe, FOUR_COMPARATORS, &units);
+        expect_units(&mut probe, FOUR_COMPARATORS);
+        for (unit, code) in [0b0101, 0b0110, 0b0111, TRACE_DATA_VALUE]
+            .into_iter()
+            .enumerate()
+        {
+            probe.expected_read(function(unit as u64), code);
+        }
         let mut state = CortexMState::new();
         let mut common = CommonCoreState::new(0);
 
-        let watchpoints = armv7m(probe, &mut state, &mut common)
-            .hw_watchpoints()
-            .unwrap();
-        assert_eq!(watchpoints.len(), 4);
-        assert!(watchpoints.iter().all(Option::is_some));
+        let refused = armv7m(probe, &mut state, &mut common)
+            .set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
+            .unwrap_err();
+        assert!(matches!(
+            refused,
+            Error::WatchpointOperation(WatchpointError::WatchpointUnitsHeldByFirmware)
+        ));
     }
 
     #[cfg(feature = "builtin-targets")]
     #[test]
     fn watchpoint_fifth_address_through_core_has_no_free_unit() {
+        const UNITS: u64 = 4;
+        let address = |unit: u64| ADDRESS + WORD * unit as u32;
         let mut probe = MockProbe::new(0);
-        let units = [
-            (0b0101, 0x2000_0000),
-            (0b0110, 0x2000_0004),
-            (0b0111, 0x2000_0008),
-            (TRACE_DATA_VALUE, 0x2000_000C),
-        ];
-        expect_units(&mut probe, FOUR_COMPARATORS, &units);
+        for unit in 0..UNITS {
+            // The first set counts the units, a later one reads DEMCR only. The units
+            // this session holds are not read again
+            if unit == 0 {
+                expect_units(&mut probe, FOUR_COMPARATORS);
+            } else {
+                expect_trcena_set(&mut probe);
+            }
+            probe.expected_read(function(unit), 0);
+            expect_set(&mut probe, unit, address(unit), WRITE);
+        }
+        // Every unit has a row: nothing is read
+        expect_trcena_set(&mut probe);
         let mut state = CortexMState::new();
         let mut common = CommonCoreState::new(0);
         let target = builtin_target(TARGET);
         let mut core = Core::new(&target, armv7m(probe, &mut state, &mut common));
+        for unit in 0..UNITS {
+            core.set_hw_watchpoint(address(unit).into(), WORD, WatchpointAccess::Write)
+                .unwrap();
+        }
 
         let refused = core
-            .set_hw_watchpoint(ADDRESS.into(), WatchpointAccess::Write)
+            .set_hw_watchpoint(address(UNITS).into(), WORD, WatchpointAccess::Write)
             .unwrap_err();
         assert!(matches!(
             refused,
@@ -1538,18 +1578,40 @@ mod tests {
 
     #[cfg(feature = "builtin-targets")]
     #[test]
-    fn watchpoint_on_a_watched_address_through_core_reuses_its_unit() {
+    fn watchpoint_on_a_watched_address_through_core_makes_no_access() {
+        // Half a word, at the same address
+        const HALF_WORD: u32 = 2;
         let mut probe = MockProbe::new(0);
-        expect_units(&mut probe, TWO_COMPARATORS, &[(0, 0), (0b0110, ADDRESS)]);
-        expect_trcena_set(&mut probe);
-        expect_set(&mut probe, 1, ADDRESS, 0b0111);
+        expect_units(&mut probe, TWO_COMPARATORS);
+        probe.expected_read(function(0), 0);
+        expect_set(&mut probe, 0, ADDRESS, WRITE);
         let mut state = CortexMState::new();
         let mut common = CommonCoreState::new(0);
         let target = builtin_target(TARGET);
         let mut core = Core::new(&target, armv7m(probe, &mut state, &mut common));
-
-        core.set_hw_watchpoint(ADDRESS.into(), WatchpointAccess::ReadWrite)
+        core.set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
             .unwrap();
+
+        // The same watchpoint answers Ok
+        core.set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
+            .unwrap();
+        // Another access or length is refused until it is cleared
+        for (len, access) in [
+            (WORD, WatchpointAccess::ReadWrite),
+            (HALF_WORD, WatchpointAccess::Write),
+        ] {
+            let refused = core
+                .set_hw_watchpoint(ADDRESS.into(), len, access)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    refused,
+                    Error::WatchpointOperation(WatchpointError::WatchpointConflict { address })
+                        if address == u64::from(ADDRESS)
+                ),
+                "{len} {access:?}: {refused:?}"
+            );
+        }
     }
 
     #[cfg(feature = "builtin-targets")]
@@ -1560,33 +1622,43 @@ mod tests {
         probe.expected_write(DEMCR, TRCENA);
         probe.expected_read(DWT_CTRL, TWO_COMPARATORS);
         probe.expected_read(function(0), 0);
-        probe.expected_read(function(1), 0);
-        expect_trcena_set(&mut probe);
-        expect_set(&mut probe, 0, ADDRESS, 0b0110);
+        expect_set(&mut probe, 0, ADDRESS, WRITE);
         let mut state = CortexMState::new();
         let mut common = CommonCoreState::new(0);
         let target = builtin_target(TARGET);
         let mut core = Core::new(&target, armv7m(probe, &mut state, &mut common));
 
-        core.set_hw_watchpoint(ADDRESS.into(), WatchpointAccess::Write)
+        core.set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
             .unwrap();
     }
 
     #[cfg(feature = "builtin-targets")]
     #[test]
-    fn watchpoint_clear_all_through_core_disables_every_unit_unread() {
+    fn watchpoint_clear_all_through_core_disables_only_its_own_units_unread() {
         let mut probe = MockProbe::new(0);
+        expect_units(&mut probe, THREE_COMPARATORS);
+        probe.expected_read(function(0), 0);
+        expect_set(&mut probe, 0, ADDRESS, WRITE);
+        // Unit 1 is someone else's, so unit 2 is taken
         expect_trcena_set(&mut probe);
-        probe.expected_read(DWT_CTRL, THREE_COMPARATORS);
-        // No listing: FUNCTION 0 to every unit, flush not checked by the mock
-        for unit in 0..3 {
-            probe.expected_write(function(unit), 0);
-        }
+        probe.expected_read(function(1), WRITE);
+        probe.expected_read(function(2), 0);
+        expect_set(&mut probe, 2, ADDRESS + WORD, WRITE);
+        // TRCENA, then FUNCTION 0 to its own units only, flush not checked by the mock
+        expect_trcena_set(&mut probe);
+        probe.expected_write(function(0), 0);
+        probe.expected_write(function(2), 0);
         let mut state = CortexMState::new();
         let mut common = CommonCoreState::new(0);
         let target = builtin_target(TARGET);
         let mut core = Core::new(&target, armv7m(probe, &mut state, &mut common));
+        core.set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
+            .unwrap();
+        core.set_hw_watchpoint((ADDRESS + WORD).into(), WORD, WatchpointAccess::Write)
+            .unwrap();
 
+        core.clear_all_hw_watchpoints().unwrap();
+        // No rows left: nothing is read or written
         core.clear_all_hw_watchpoints().unwrap();
     }
 

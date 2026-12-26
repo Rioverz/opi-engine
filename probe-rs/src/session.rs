@@ -218,7 +218,7 @@ impl Session {
             Self::attach_jtag(probe, target, attach_method, permissions, cores)?
         };
 
-        session.clear_all_hw_breakpoints()?;
+        session.clear_at_attach()?;
 
         Ok(session)
     }
@@ -1144,11 +1144,10 @@ impl Session {
         }
     }
 
-    /// Clears all hardware watchpoints on all cores.
+    /// Clears the hardware watchpoints this session set on all cores.
     ///
-    /// Unlike the breakpoint clear, no core is halted: a core reports its watchpoints and has
-    /// them cleared through its debug registers while it runs, and a core without a watchpoint
-    /// implementation reports none.
+    /// No core is halted: a core clears its watchpoints through its debug registers while it
+    /// runs, and a core without a watchpoint implementation has none.
     pub fn clear_all_hw_watchpoints(&mut self) -> Result<(), Error> {
         { 0..self.cores.len() }.try_for_each(|core| match self.core(core) {
             Ok(mut core) => core.clear_all_hw_watchpoints(),
@@ -1177,6 +1176,29 @@ impl Session {
                     Err(err) => Err(err),
                 }
             })
+        })
+    }
+
+    /// The attach clear: the breakpoints of all cores, and the watchpoint units of core 0,
+    /// which a debugger before may have left on, in one halted pass. A failed watchpoint
+    /// clear is logged and the attach goes on.
+    fn clear_at_attach(&mut self) -> Result<(), Error> {
+        self.halted_access(|session| {
+            session.clear_all_hw_breakpoints()?;
+            match session.core(0) {
+                Ok(mut core) => {
+                    if let Err(error) = core.wipe_hw_watchpoints() {
+                        tracing::warn!(
+                            "could not turn off the watchpoint units at attach: {error}"
+                        );
+                    }
+                }
+                Err(Error::CoreDisabled(_)) => {}
+                Err(error) => {
+                    tracing::warn!("could not turn off the watchpoint units at attach: {error}")
+                }
+            }
+            Ok(())
         })
     }
 
@@ -1209,16 +1231,18 @@ const _: fn() = || {
 impl Drop for Session {
     #[tracing::instrument(name = "session_drop", skip(self))]
     fn drop(&mut self) {
-        if let Err(err) = self.clear_all_hw_breakpoints() {
+        // Watchpoints first and with no halt, so a core that cannot be
+        // halted still loses them and none halts a core after this
+        if let Err(err) = self.clear_all_hw_watchpoints() {
             tracing::warn!(
-                "Could not clear all hardware breakpoints: {:?}",
+                "Could not clear all hardware watchpoints: {:?}",
                 anyhow::anyhow!(err)
             );
         }
 
-        if let Err(err) = self.clear_all_hw_watchpoints() {
+        if let Err(err) = self.clear_all_hw_breakpoints() {
             tracing::warn!(
-                "Could not clear all hardware watchpoints: {:?}",
+                "Could not clear all hardware breakpoints: {:?}",
                 anyhow::anyhow!(err)
             );
         }

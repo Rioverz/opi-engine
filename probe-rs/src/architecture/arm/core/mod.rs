@@ -170,6 +170,10 @@ pub struct CortexMState {
     /// The DEMCR bits of the vector catches that are on, to set them again after a reset that
     /// clears them.
     vector_catches: u32,
+
+    /// The watchpoints this session set. A reset of the debug logic keeps
+    /// them, like the vector catches.
+    pub(super) watchpoints: dwt_watchpoint::Table,
 }
 
 impl CortexMState {
@@ -182,6 +186,7 @@ impl CortexMState {
             pending_step: false,
             pc_written: false,
             vector_catches: 0,
+            watchpoints: dwt_watchpoint::Table::default(),
         }
     }
 
