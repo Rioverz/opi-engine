@@ -46,6 +46,7 @@
 mod builder;
 mod compare;
 mod download;
+mod effects;
 mod encoder;
 mod erase;
 mod error;
@@ -66,6 +67,7 @@ pub use compare::{
     CompareContext, CompareCost, CompareOutcome, FlashCompare, Outside, SectorCheck,
 };
 pub use download::*;
+pub use effects::{CoreEffects, TargetEffects};
 pub use erase::*;
 pub use error::*;
 pub use flash_algorithm::*;

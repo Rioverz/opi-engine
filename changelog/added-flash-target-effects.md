@@ -1,0 +1,1 @@
+Added `TargetEffects`, returned by the new `FlashLoader::commit_reporting` and `verify_reporting` and by `erase_reporting` and `erase_all_reporting`: which cores probe-rs loaded an algorithm on, reset or started a step for that may change flash, whether the chip's own erase sequence ran, and which flash algorithms started a chip erase.
