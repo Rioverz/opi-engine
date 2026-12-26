@@ -35,7 +35,7 @@ use crate::architecture::xtensa::communication_interface::{
 use crate::probe::jlink::bits::IteratorExt;
 use crate::probe::jlink::config::JlinkConfig;
 use crate::probe::jlink::connection::JlinkConnection;
-use crate::probe::usb_util::InterfaceExt;
+use crate::probe::usb_util::{InterfaceExt, claim_error};
 use crate::probe::{BitbangJtag, JtagChain, JtagChainAccess, JtagChainState, TapState};
 use crate::{
     architecture::{
@@ -190,7 +190,7 @@ impl ProbeFactory for JLinkFactory {
         let handle = handle
             .claim_interface(intf)
             .wait()
-            .map_err(|e| open_error(e.into(), "taking control over USB device"))?;
+            .map_err(|e| claim_error(e, |e| open_error(e, "taking control over USB device")))?;
 
         let mut this = JLink {
             read_ep,

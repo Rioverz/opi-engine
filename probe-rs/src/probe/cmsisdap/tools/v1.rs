@@ -149,9 +149,12 @@ fn may_have_hid_interface(device: &nusb::DeviceInfo) -> bool {
 ///
 /// `hid_device_info` is the probe as nusb listed it, if it did. It picks the HID interface when
 /// the probe has several.
+///
+/// Skips the probes with a serial number in `held`, where `""` stands for no serial number.
 pub(super) fn open_device(
     selector: &UsbSelector,
     hid_device_info: Option<DebugProbeInfo>,
+    held: &[String],
 ) -> Result<(CmsisDapDevice, Option<String>), ProbeCreationError> {
     // If nusb failed or the device didn't support v2, try using hidapi to open in v1 mode.
     let vid = selector.vendor_id;
@@ -194,7 +197,9 @@ pub(super) fn open_device(
                 device_match &= info.interface_number() == hid_interface as i32;
             }
 
-            device_match && hid_interface_qualifies(info, &usb_devices)
+            device_match
+                && !is_held(info.serial_number(), held)
+                && hid_interface_qualifies(info, &usb_devices)
         })
         .ok_or(ProbeCreationError::NotFound)?;
 
@@ -227,6 +232,10 @@ pub(super) fn open_device(
             Err(ProbeCreationError::NotFound)
         }
     }
+}
+
+fn is_held(serial_number: Option<&str>, held: &[String]) -> bool {
+    held.iter().any(|held| held == serial_number.unwrap_or(""))
 }
 
 /// The size of the output report in the HID interface's report descriptor.
@@ -312,13 +321,29 @@ fn hid_report_size(device: &hidapi::DeviceInfo) -> usize {
 #[cfg(test)]
 mod tests {
     use super::super::USB_CMSIS_DAP_CLASS;
-    use super::{USB_CLASS_HID, hid_may_be_cmsis_dap, output_report_size};
+    use super::{USB_CLASS_HID, hid_may_be_cmsis_dap, is_held, output_report_size};
 
     const CDC: u8 = 0x02;
     const CDC_DATA: u8 = 0x0A;
 
     /// An interface's number, class and string.
     type Interface = (u8, u8, Option<&'static str>);
+
+    #[test]
+    fn only_a_probe_with_the_serial_number_of_a_held_one_is_held() {
+        let held = ["A".to_string(), "B".to_string()];
+        assert!(is_held(Some("A"), &held));
+        assert!(is_held(Some("B"), &held));
+        assert!(!is_held(Some("C"), &held));
+        assert!(!is_held(None, &held));
+        assert!(!is_held(Some("A"), &[]));
+        assert!(!is_held(None, &[]));
+
+        // A held probe without a serial number.
+        let held = [String::new()];
+        assert!(is_held(None, &held));
+        assert!(!is_held(Some("A"), &held));
+    }
 
     #[test]
     fn hid_may_be_cmsis_dap_by_interface_names() {

@@ -297,6 +297,19 @@ pub enum DebugProbeError {
     Timeout,
 }
 
+impl DebugProbeError {
+    /// Returns `true` if a USB interface of the probe could not be claimed because another
+    /// program, a kernel driver or another handle holds it, or Windows denies access to it.
+    pub fn is_busy(&self) -> bool {
+        match self {
+            Self::Usb(e) | Self::ProbeCouldNotBeCreated(ProbeCreationError::Usb(e)) => {
+                usb_util::is_busy_io(e)
+            }
+            _ => false,
+        }
+    }
+}
+
 impl<T: ProbeError> From<T> for DebugProbeError {
     fn from(e: T) -> Self {
         Self::ProbeSpecific(BoxedProbeError::from(e))

@@ -416,6 +416,10 @@ pub fn open_device_from_selector(
     // try to open that.
     #[cfg(feature = "cmsisdap_v1")]
     let mut hid_device_info = None;
+    // The serial numbers of the probes with a busy v2 interface. Opening one of them over HID
+    // would give it a second user.
+    #[cfg(feature = "cmsisdap_v1")]
+    let mut held = Vec::new();
     // Why a v2 interface could not be claimed, reported if no mode opens the
     // probe.
     let mut claim_error = None;
@@ -460,13 +464,18 @@ pub fn open_device_from_selector(
                             return Ok((opened, device.product_string().map(str::to_owned)));
                         }
                         V2Open::NotOpened(error) => {
-                            if error.is_some() {
-                                claim_error = error;
-                            }
                             #[cfg(feature = "cmsisdap_v1")]
+                            if error
+                                .as_ref()
+                                .is_some_and(crate::probe::usb_util::is_busy_io)
                             {
+                                held.push(device.serial_number().unwrap_or("").to_owned());
+                            } else {
                                 // Otherwise, save as a potential CMSIS-DAP v1 HID device and continue.
                                 hid_device_info = Some(device_info);
+                            }
+                            if error.is_some() {
+                                claim_error = error;
                             }
                         }
                     }
@@ -494,8 +503,18 @@ pub fn open_device_from_selector(
         return Err(not_opened(claim_error));
     }
 
+    // The HID open does not compare the interface or the location, so while the selected probe is
+    // held it could take another one.
     #[cfg(feature = "cmsisdap_v1")]
-    v1::open_device(selector, hid_device_info).map_err(|error| match error {
+    if !held.is_empty()
+        && hid_device_info.is_none()
+        && (selector.interface.is_some() || selector.usb_location.is_some())
+    {
+        return Err(not_opened(claim_error));
+    }
+
+    #[cfg(feature = "cmsisdap_v1")]
+    v1::open_device(selector, hid_device_info, &held).map_err(|error| match error {
         ProbeCreationError::NotFound => not_opened(claim_error),
         error => error,
     })

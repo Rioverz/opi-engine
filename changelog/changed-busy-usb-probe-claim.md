@@ -1,0 +1,1 @@
+An error now says, through `DebugProbeError::is_busy`, when a USB interface claim was refused because another program, a kernel driver or a handle holds it, or because Windows denies access to it, and a CMSIS-DAP probe held over v2 no longer falls back to HID.
