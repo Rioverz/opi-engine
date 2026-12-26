@@ -98,6 +98,10 @@ impl Dfsr {
             // even if other reasons are possible as well.
             if self.bkpt() {
                 HaltReason::Breakpoint(BreakpointCause::Unknown)
+            } else if self.dwttrap() {
+                // A watchpoint, also when a step, a halt request or a vector catch
+                // came at the same time
+                HaltReason::Watchpoint
             } else {
                 HaltReason::Multiple
             }
@@ -196,8 +200,10 @@ impl CortexMState {
         status.is_halted() || self.vector_catches != 0
     }
 
-    /// Forgets what a reset of the debug logic clears, except the vector catches.
+    /// Forgets what a reset of the debug logic clears, except the vector catches and the
+    /// watchpoints the session set. The matches of the last halt are forgotten.
     fn forget_debug_state(&mut self, status: &mut CoreStatus) {
+        self.watchpoints.forget_matched();
         self.hw_breakpoints_enabled = false;
         *status = CoreStatus::Unknown;
         self.semihosting_command = None;

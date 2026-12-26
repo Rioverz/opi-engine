@@ -567,6 +567,7 @@ fn wait_for_core_register_transfer(
 mod tests {
     mod semihosting_cache;
     mod simulated_core;
+    mod watchpoint_halt;
 
     use super::{clear_step_before_reset, exit_halt, is_bkpt_instruction, vector_catch_bits};
     use crate::CoreType;

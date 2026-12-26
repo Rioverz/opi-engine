@@ -89,6 +89,8 @@ pub(crate) struct Table {
     /// The largest length the comparators take, read by the attach wipe.
     max_len: Option<u32>,
     rows: Vec<Row>,
+    /// The addresses whose comparator matched at the last halt read.
+    matched: Vec<u64>,
 }
 
 impl Table {
@@ -99,6 +101,42 @@ impl Table {
 
     fn holds(&self, unit: usize) -> bool {
         self.rows.iter().any(|row| row.unit == unit)
+    }
+
+    /// The addresses of the rows whose comparator matched at the last halt.
+    pub(super) fn matched(&self) -> Vec<u64> {
+        self.matched.clone()
+    }
+
+    /// Forgets the matches of the last halt, as the core no longer halts there.
+    pub(super) fn forget_matched(&mut self) {
+        self.matched.clear();
+    }
+}
+
+/// Takes the matches of a new halt. With `dwttrap`, reads FUNCTION of each
+/// row once and keeps the addresses with MATCHED set. A failed read is
+/// logged and leaves no match, so the halt is still reported.
+///
+/// Call it before any other FUNCTION read, which clears MATCHED on Armv7-M
+/// (DDI 0403E.e C1.8.17).
+pub(super) fn note_halt(memory: &mut dyn ArmMemoryInterface, table: &mut Table, dwttrap: bool) {
+    table.matched.clear();
+    if !dwttrap {
+        return;
+    }
+    for row in &table.rows {
+        match memory.read_word_32(comparator_register::<Function>(row.unit)) {
+            Ok(function) if Function(function).matched() => {
+                table.matched.push(row.address.into());
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!("could not read which watchpoint matched: {error}");
+                table.matched.clear();
+                return;
+            }
+        }
     }
 }
 
@@ -386,6 +424,13 @@ mod tests {
         expect_set(probe, 0, ADDRESS, WRITE);
     }
 
+    // The second set: unit 0 is held and not read, unit 1 read free and taken
+    fn expect_second_set(probe: &mut MockProbe) {
+        probe.expected_read(DEMCR, TRCENA);
+        probe.expected_read(function(1), 0);
+        expect_set(probe, 1, SECOND, WRITE);
+    }
+
     // The largest length read on `unit`: every MASK bit written, MASK read, MASK 0
     fn expect_largest_length(probe: &mut MockProbe, unit: u64, kept: u32) {
         probe.expected_write(mask(unit), MASK_ALL);
@@ -608,6 +653,43 @@ mod tests {
         );
         // Taken: the next same set makes no access
         set_write(&mut probe, &mut table, ADDRESS);
+    }
+
+    #[test]
+    fn a_halt_keeps_the_rows_whose_function_reads_matched() {
+        let mut probe = MockProbe::new(0);
+        expect_first_set(&mut probe);
+        expect_second_set(&mut probe);
+        // A watchpoint halt: FUNCTION of each row read once
+        probe.expected_read(function(0), MATCHED | WRITE);
+        probe.expected_read(function(1), WRITE);
+        // The next watchpoint halt replaces the matches
+        probe.expected_read(function(0), WRITE);
+        probe.expected_read(function(1), MATCHED | WRITE);
+        let mut table = Table::default();
+        set_write(&mut probe, &mut table, ADDRESS);
+        set_write(&mut probe, &mut table, SECOND);
+
+        note_halt(&mut probe, &mut table, true);
+        assert_eq!(table.matched(), vec![u64::from(ADDRESS)]);
+        note_halt(&mut probe, &mut table, true);
+        assert_eq!(table.matched(), vec![u64::from(SECOND)]);
+        // A halt with no DWT trap reads nothing and forgets them
+        note_halt(&mut probe, &mut table, false);
+        assert!(table.matched().is_empty());
+    }
+
+    #[test]
+    fn a_halt_forgets_its_matches_when_the_core_runs() {
+        let mut probe = MockProbe::new(0);
+        expect_first_set(&mut probe);
+        probe.expected_read(function(0), MATCHED | WRITE);
+        let mut table = Table::default();
+        set_write(&mut probe, &mut table, ADDRESS);
+        note_halt(&mut probe, &mut table, true);
+
+        table.forget_matched();
+        assert!(table.matched().is_empty());
     }
     // Row `index` as (unit, address, len, access, taken)
     fn row(table: &Table, index: usize) -> (usize, u32, u32, WatchpointAccess, bool) {

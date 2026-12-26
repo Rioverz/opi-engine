@@ -11,6 +11,7 @@ use crate::architecture::arm::{
 use crate::core::{CommonCoreState, CoreDriver};
 use crate::semihosting::{ExitErrorDetails, SemihostingCommand};
 use crate::{BreakpointCause, CoreStatus, HaltReason, MemoryInterface, probe::DebugProbeError};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const DCRSR: u64 = 0xE000_EDF4;
@@ -21,10 +22,20 @@ const S_REGRDY: u32 = 1 << 16;
 const S_RESET_ST: u32 = 1 << 25;
 const DFSR_HALTED: u32 = 1 << 0;
 const DFSR_BKPT: u32 = 1 << 1;
+const DFSR_DWTTRAP: u32 = 1 << 2;
 const PC: usize = 15;
 const SYS_EXIT: u32 = 0x18;
 const SEMIHOSTING_TRAP: [u8; 2] = 0xBEAB_u16.to_le_bytes();
 const USER_BREAKPOINT: [u8; 2] = 0xBE00_u16.to_le_bytes();
+const NOP: [u8; 2] = 0xBF00_u16.to_le_bytes();
+// The DWT registers, DDI 0403E.e C1.8
+const DWT: std::ops::Range<u64> = 0xE000_1000..0xE000_2000;
+// FP_CTRL and the first FP_COMP, DDI 0403E.e C1.11: NUM_CODE[7:4], KEY and ENABLE, revision 0
+const FP_CTRL: u64 = 0xE000_2000;
+const FP_COMP0: u64 = 0xE000_2008;
+const FP_CTRL_KEY: u32 = 1 << 1;
+const FP_CTRL_ENABLE: u32 = 1 << 0;
+const FP_CTRL_NUM_CODE_SHIFT: u32 = 4;
 
 /// A core that is not halted: running, sleeping or locked up
 pub const NOT_HALTED: [(u32, CoreStatus); 3] = [
@@ -44,6 +55,20 @@ pub struct Registers {
     pub slow_step: bool,
     /// Reads of r0, one for each decoded call
     pub decodes: usize,
+    /// Steps the core was given
+    pub steps: usize,
+    /// A step also hits a watchpoint
+    pub step_hits_watchpoint: bool,
+    /// The DWT words, read back as last written or set by the test
+    pub dwt: HashMap<u64, u32>,
+    /// Breakpoint units of the FPB, none by default
+    pub fpb_units: u32,
+    /// A read of this address fails
+    pub failing_read: Option<u64>,
+    /// Every word written, in order
+    pub writes: Vec<(u64, u32)>,
+    fpb_enabled: bool,
+    fp_comp: HashMap<u64, u32>,
     stepping: bool,
     dfsr: u32,
     core: [u32; 128],
@@ -71,6 +96,18 @@ impl Registers {
         self.halt_at(pc, USER_BREAKPOINT);
     }
 
+
+    /// The program counter
+    pub fn pc(&self) -> u32 {
+        self.core[PC]
+    }
+
+    /// Halts with `dfsr`, at an instruction that is no `BKPT`
+    pub fn halt_with(&mut self, pc: u32, dfsr: u32) {
+        self.halt_at(pc, NOP);
+        self.dfsr = dfsr;
+    }
+
     fn read(&mut self, address: u64) -> u32 {
         match address {
             DHCSR => {
@@ -89,11 +126,19 @@ impl Registers {
             }
             DFSR => self.dfsr,
             DCRDR => self.transfer,
+            address if DWT.contains(&address) => self.dwt.get(&address).copied().unwrap_or(0),
+            FP_CTRL => self.fpb_units << FP_CTRL_NUM_CODE_SHIFT | u32::from(self.fpb_enabled),
+            address if self.is_fp_comp(address) => self.fp_comp.get(&address).copied().unwrap_or(0),
             _ => 0,
         }
     }
 
+    fn is_fp_comp(&self, address: u64) -> bool {
+        (FP_COMP0..FP_COMP0 + 4 * u64::from(self.fpb_units)).contains(&address)
+    }
+
     fn write(&mut self, address: u64, value: u32) {
+        self.writes.push((address, value));
         match address {
             DFSR => self.dfsr &= !value,
             DCRDR => self.transfer = value,
@@ -107,6 +152,13 @@ impl Registers {
                 }
             }
             DHCSR if value & KEY == KEY => self.control(value),
+            address if DWT.contains(&address) => {
+                self.dwt.insert(address, value);
+            }
+            FP_CTRL if value & FP_CTRL_KEY != 0 => self.fpb_enabled = value & FP_CTRL_ENABLE != 0,
+            address if self.is_fp_comp(address) => {
+                self.fp_comp.insert(address, value);
+            }
             _ => {}
         }
     }
@@ -120,6 +172,7 @@ impl Registers {
             return;
         }
         if value & C_STEP != 0 {
+            self.steps += 1;
             self.stepping = self.slow_step;
             // A breakpoint instruction halts again at its own address
             if matches!(self.instruction, SEMIHOSTING_TRAP | USER_BREAKPOINT) {
@@ -127,6 +180,9 @@ impl Registers {
             } else {
                 self.core[PC] += 2;
                 self.dfsr |= DFSR_HALTED;
+                if self.step_hits_watchpoint {
+                    self.dfsr |= DFSR_DWTTRAP;
+                }
             }
         } else {
             self.state = 0;
@@ -147,6 +203,14 @@ impl Simulation {
             slow_step: false,
             stepping: false,
             decodes: 0,
+            steps: 0,
+            step_hits_watchpoint: false,
+            dwt: HashMap::new(),
+            fpb_units: 0,
+            failing_read: None,
+            writes: Vec::new(),
+            fpb_enabled: false,
+            fp_comp: HashMap::new(),
             dfsr: 0,
             core: [0; 128],
             transfer: 0,
@@ -167,6 +231,28 @@ pub fn on_each_core(test: impl Fn(&str, &mut dyn CoreDriver, &Simulation)) {
         (Simulation::new(), state)
     };
     on_each_core_from(attached, test);
+}
+
+/// Runs a test on each Cortex-M core with DWT watchpoints, attached while it was running
+pub fn on_each_core_with_dwt(test: impl Fn(&str, &mut dyn CoreDriver, &Simulation)) {
+    let sequence = DefaultArmSequence::create;
+    let attached = || {
+        let mut state = CortexMState::new();
+        state.initialize();
+        (Simulation::new(), state)
+    };
+
+    let (simulation, mut state) = attached();
+    let memory = Box::new(simulation.clone());
+    let mut common = CommonCoreState::new(0);
+    let mut core = Armv6m::new(memory, &mut state, &mut common, sequence()).unwrap();
+    test("ARMv6-M", &mut core, &simulation);
+
+    let (simulation, mut state) = attached();
+    let memory = Box::new(simulation.clone());
+    let mut common = CommonCoreState::new(0);
+    let mut core = Armv7m::new(memory, &mut state, &mut common, sequence()).unwrap();
+    test("ARMv7-M", &mut core, &simulation);
 }
 
 fn on_each_core_from(
@@ -220,7 +306,11 @@ impl MemoryInterface<ArmError> for Simulation {
 
     fn read_32(&mut self, address: u64, data: &mut [u32]) -> Result<(), ArmError> {
         for (address, value) in (address..).step_by(4).zip(data) {
-            *value = self.registers().read(address);
+            let mut registers = self.registers();
+            if registers.failing_read == Some(address) {
+                return Err(ArmError::Timeout);
+            }
+            *value = registers.read(address);
         }
         Ok(())
     }

@@ -470,6 +470,10 @@ impl<'probe> Armv6m<'probe> {
     }
 
     fn set_core_status(&mut self, new_status: CoreStatus) {
+        // A match belongs to the halt it was read at
+        if !new_status.is_halted() {
+            self.state.watchpoints.forget_matched();
+        }
         super::update_core_status(&mut self.memory, &mut self.common.status, new_status);
     }
 
@@ -534,6 +538,14 @@ impl<'probe> Armv6m<'probe> {
 
         if let Some(dfsr) = dfsr {
             let mut reason = dfsr.halt_reason();
+            if reason != HaltReason::Unknown {
+                // Before the DFSR clear and any FUNCTION read
+                dwt_watchpoint::note_halt(
+                    &mut *self.memory,
+                    &mut self.state.watchpoints,
+                    dfsr.dwttrap(),
+                );
+            }
             reason = self.state.resolve_halt_reason(reason);
 
             // Clear bits from Dfsr register
@@ -972,6 +984,10 @@ impl CoreDriver for Armv6m<'_> {
 
     fn wipe_hw_watchpoints(&mut self) -> Result<(), Error> {
         dwt_watchpoint::wipe(&mut *self.memory, &mut self.state.watchpoints)
+    }
+
+    fn matched_hw_watchpoints(&self) -> Vec<u64> {
+        self.state.watchpoints.matched()
     }
 
     fn hw_breakpoints_enabled(&self) -> bool {
