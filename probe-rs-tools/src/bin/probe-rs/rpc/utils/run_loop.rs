@@ -821,7 +821,7 @@ impl WatchedCore {
         result
     }
 
-    /// Returns whether the core is in the halt that the run loop asked for. [`Core::run`] steps
+    /// Returns whether the core is in the halt that the run loop asked for. [`Core::run`] may step
     /// first, so a resume that failed can leave a step as the reason.
     fn is_own_halt(&self, status: CoreStatus) -> bool {
         self.catches == Catches::Halting

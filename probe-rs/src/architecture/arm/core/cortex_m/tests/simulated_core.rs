@@ -36,6 +36,12 @@ const FP_COMP0: u64 = 0xE000_2008;
 const FP_CTRL_KEY: u32 = 1 << 1;
 const FP_CTRL_ENABLE: u32 = 1 << 0;
 const FP_CTRL_NUM_CODE_SHIFT: u32 = 4;
+const FP_COMP_ENABLE: u32 = 1 << 0;
+// REPLACE[31:30] of a revision 1 unit: the lower halfword, the upper one or both
+const FP_COMP_REPLACE_SHIFT: u32 = 30;
+const FP_COMP_LOWER: u32 = 0b01;
+const FP_COMP_UPPER: u32 = 0b10;
+const FP_COMP_WORD: u32 = 0x1FFF_FFFC;
 
 /// A core that is not halted: running, sleeping or locked up
 pub const NOT_HALTED: [(u32, CoreStatus); 3] = [
@@ -96,6 +102,10 @@ impl Registers {
         self.halt_at(pc, USER_BREAKPOINT);
     }
 
+    /// Halts on a hardware breakpoint, at an instruction that is no `BKPT`
+    pub fn halt_on_hardware_breakpoint(&mut self, pc: u32) {
+        self.halt_at(pc, NOP);
+    }
 
     /// The program counter
     pub fn pc(&self) -> u32 {
@@ -106,6 +116,18 @@ impl Registers {
     pub fn halt_with(&mut self, pc: u32, dfsr: u32) {
         self.halt_at(pc, NOP);
         self.dfsr = dfsr;
+    }
+
+    /// Puts the trap of an exit call with this reason at the PC, not run yet
+    pub fn put_call(&mut self, reason: u32) {
+        self.instruction = SEMIHOSTING_TRAP;
+        self.core[0] = SYS_EXIT;
+        self.core[1] = reason;
+    }
+
+    /// Puts a breakpoint instruction that is no call at the PC, not run yet
+    pub fn put_user_breakpoint(&mut self) {
+        self.instruction = USER_BREAKPOINT;
     }
 
     fn read(&mut self, address: u64) -> u32 {
@@ -135,6 +157,27 @@ impl Registers {
 
     fn is_fp_comp(&self, address: u64) -> bool {
         (FP_COMP0..FP_COMP0 + 4 * u64::from(self.fpb_units)).contains(&address)
+    }
+
+    /// Whether an enabled breakpoint unit holds the PC
+    fn breakpoint_at_pc(&self) -> bool {
+        let pc = self.core[PC];
+        self.fpb_enabled
+            && self.fp_comp.values().any(|comp| {
+                let holds_pc = match comp >> FP_COMP_REPLACE_SHIFT {
+                    // The whole address, as Armv8-M has it
+                    0 => comp & !FP_COMP_ENABLE == pc,
+                    replace => {
+                        let half = if pc & 0b10 == 0 {
+                            FP_COMP_LOWER
+                        } else {
+                            FP_COMP_UPPER
+                        };
+                        replace & half != 0 && comp & FP_COMP_WORD == pc & FP_COMP_WORD
+                    }
+                };
+                comp & FP_COMP_ENABLE != 0 && holds_pc
+            })
     }
 
     fn write(&mut self, address: u64, value: u32) {
@@ -174,8 +217,10 @@ impl Registers {
         if value & C_STEP != 0 {
             self.steps += 1;
             self.stepping = self.slow_step;
-            // A breakpoint instruction halts again at its own address
-            if matches!(self.instruction, SEMIHOSTING_TRAP | USER_BREAKPOINT) {
+            // A breakpoint unit or instruction halts again at its own address
+            if self.breakpoint_at_pc()
+                || matches!(self.instruction, SEMIHOSTING_TRAP | USER_BREAKPOINT)
+            {
                 self.dfsr |= DFSR_BKPT;
             } else {
                 self.core[PC] += 2;

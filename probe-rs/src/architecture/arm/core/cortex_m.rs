@@ -543,6 +543,48 @@ pub(crate) fn is_bkpt_instruction(instruction: u16) -> bool {
     instruction & BKPT_MASK == BKPT_ENCODING
 }
 
+/// Whether `run` releases the core after the step over the breakpoint it
+/// halted on, from the status that step left.
+///
+/// The step itself ends with reason `Step`, also when it passed a `BKPT` by
+/// moving the PC. `Request` after this step comes only from the halt of a
+/// core the step locked up, which `run` releases as before. Any other
+/// reason, a watchpoint among them, was raised by the step's instruction,
+/// and the core stays halted to report it.
+pub(super) fn step_lets_run_go_on(status: CoreStatus) -> bool {
+    matches!(
+        status,
+        CoreStatus::Halted(crate::HaltReason::Step | crate::HaltReason::Request)
+    )
+}
+
+/// Returns whether a step that ran a `BKPT` at the PC moves the PC past it: only after a
+/// breakpoint halt, with the PC not written since. That halt was reported with any call decoded,
+/// so moving on loses nothing. After any other halt, or a PC write, the `BKPT` had not run, and
+/// the halt it raises in the step is new. OpenOCD's step does the same, but does not look at a
+/// written PC. probe-rs upstream also keeps the PC when an enabled unit holds it, so a unit on
+/// a `BKPT` is never passed.
+pub(super) fn step_passes_bkpt(status: CoreStatus, pc_written: bool) -> bool {
+    !pc_written && matches!(status, CoreStatus::Halted(crate::HaltReason::Breakpoint(_)))
+}
+
+/// Returns whether an enabled breakpoint unit holds the PC of a halted core,
+/// so a run or a step from there would halt again at once. Reads the PC once
+/// and the breakpoint units with `units`, and nothing when the units are off.
+/// `units` reads a unit that cannot be decoded as `None`, as not at the PC.
+/// An FPBv1 unit set for the upper halfword reads back with bit 1 set, so a
+/// PC there matches it exactly.
+pub(super) fn breakpoint_unit_at_pc<C: crate::core::CoreDriver + ?Sized>(
+    core: &mut C,
+    units: impl FnOnce(&mut C) -> Result<Vec<Option<u64>>, Error>,
+) -> Result<bool, Error> {
+    if !core.hw_breakpoints_enabled() {
+        return Ok(false);
+    }
+    let pc: u64 = core.read_core_reg(core.program_counter().id)?.try_into()?;
+    Ok(units(core)?.contains(&Some(pc)))
+}
+
 /// Reads the halfword at `address` and checks if it is a `BKPT`.
 ///
 /// If the read fails we treat it as not a `BKPT`, so we never skip an instruction we couldn't read.
@@ -579,6 +621,7 @@ fn wait_for_core_register_transfer(
 
 #[cfg(test)]
 mod tests {
+    mod run_after_halt;
     mod semihosting_cache;
     mod simulated_core;
     mod watchpoint_halt;

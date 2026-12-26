@@ -326,6 +326,11 @@ impl<'probe> Core<'probe> {
     }
 
     /// Continue to execute instructions.
+    ///
+    /// On Cortex-M a core steps first over a breakpoint it halted on, or over an enabled
+    /// breakpoint unit at the PC; the step turns the units off for that one instruction. When
+    /// that step halts the core for another reason, such as a watchpoint, the core stays halted
+    /// with that reason.
     #[tracing::instrument(skip(self))]
     pub fn run(&mut self) -> Result<(), Error> {
         self.inner.run()
