@@ -833,6 +833,46 @@ impl<'probe> Armv7m<'probe> {
         self.fpb_revision = Some(ctrl.rev());
         Ok(ctrl)
     }
+
+    /// Reads the breakpoint units, as `hw_breakpoints` does. With `skip_undecodable`, a unit whose
+    /// value cannot be decoded reads as `None`: an FPBv1 unit with REPLACE 0, which remaps flash, or
+    /// with REPLACE 3, which matches both halfwords. A failed read still fails.
+    fn breakpoint_units(&mut self, skip_undecodable: bool) -> Result<Vec<Option<u64>>, Error> {
+        let mut breakpoints = vec![];
+        let ctrl_reg = self.read_fp_ctrl()?;
+
+        let num_hw_breakpoints = fpb_units(ctrl_reg)? as usize;
+        { 0..num_hw_breakpoints }.try_for_each(|bp_unit_index| -> Result<(), Error> {
+            // FpRev1 and FpRev2 needs different decoding of the register value, but the location where we read from is the same ...
+            let reg_addr =
+                FpRev1CompX::get_mmio_address() + (bp_unit_index * size_of::<u32>()) as u64;
+            // The raw breakpoint address as read from memory.
+            let register_value = self.memory.read_word_32(reg_addr)?;
+            // The breakpoint address after it has been adjusted for FpRev 1 or 2.
+            let breakpoint: u32;
+            if register_value & 0b1 == 0b1 {
+                // We only care about `enabled` breakpoints.
+                if ctrl_reg.rev() == 0 {
+                    match FpRev1CompX::get_breakpoint_comparator(register_value) {
+                        Ok(address) => breakpoint = address,
+                        Err(_) if skip_undecodable => {
+                            breakpoints.push(None);
+                            return Ok(());
+                        }
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    // `fpb_units` refused the other revisions.
+                    breakpoint = FpRev2CompX::from(register_value).bpaddr() << 1;
+                }
+                breakpoints.push(Some(breakpoint as u64));
+            } else {
+                breakpoints.push(None);
+            }
+            Ok(())
+        })?;
+        Ok(breakpoints)
+    }
 }
 
 /// Returns the number of code comparators. Only FPB versions 1 and 2 are supported.
@@ -970,13 +1010,28 @@ impl CoreDriver for Armv7m<'_> {
     }
 
     fn run(&mut self) -> Result<(), Error> {
-        // Before we run, we always perform a single instruction step, to account for possible
-        // breakpoints that might get us stuck on the current instruction. If the PC was written
-        // since we halted, the core is no longer on that instruction and there is nothing to
-        // step over.
-        if !self.state.pc_written {
+        // A breakpoint at the PC would halt the core again at once, so step over it first:
+        // the breakpoint the core halted on, unless the PC was written since, or an enabled
+        // breakpoint unit at the PC, whatever the halt. Any other halt is released with no
+        // step, so a watchpoint hit in that instruction is not lost.
+        let on_breakpoint = !self.state.pc_written
+            && matches!(
+                self.common.status,
+                CoreStatus::Halted(HaltReason::Breakpoint(_))
+            );
+        let halted = matches!(self.common.status, CoreStatus::Halted(_));
+        if on_breakpoint
+            || (halted
+                && super::cortex_m::breakpoint_unit_at_pc(self, |core| {
+                    core.breakpoint_units(true)
+                })?)
+        {
             self.step()?;
             self.state.clear_pending_step();
+            // A halt the step raised itself, such as a watchpoint, stays for the caller
+            if !super::cortex_m::step_lets_run_go_on(self.common.status) {
+                return Ok(());
+            }
         }
         self.state.pc_written = false;
 
@@ -1057,11 +1112,16 @@ impl CoreDriver for Armv7m<'_> {
     }
 
     fn step(&mut self) -> Result<CoreInformation, Error> {
-        // First check if we stopped on a breakpoint, because this requires special handling before we can continue.
+        let pass_bkpt =
+            super::cortex_m::step_passes_bkpt(self.common.status, self.state.pc_written);
+        // A breakpoint at the PC would stop the step at once, so the units go off for this one
+        // step: after a breakpoint halt, or when an enabled unit holds the PC, whatever the halt.
         let breakpoint_at_pc = if matches!(
             self.common.status,
             CoreStatus::Halted(HaltReason::Breakpoint(_))
-        ) {
+        ) || (matches!(self.common.status, CoreStatus::Halted(_))
+            && super::cortex_m::breakpoint_unit_at_pc(self, |core| core.breakpoint_units(true))?)
+        {
             let pc_before_step = self.read_core_reg(self.program_counter().into())?;
             self.enable_breakpoints(false)?;
             Some(pc_before_step)
@@ -1096,10 +1156,10 @@ impl CoreDriver for Armv7m<'_> {
         if let Some(pc_before_step) = breakpoint_at_pc {
             // If we were stopped on a software breakpoint, then we need to manually advance the PC, or else we will be stuck here forever.
             // A `b .` (branch to itself) also leaves the PC unchanged, so only skip a real `BKPT`.
-            if pc_before_step == pc_after_step
-                && !self
-                    .hw_breakpoints()?
-                    .contains(&pc_before_step.try_into().ok())
+            // The breakpoint units are off, so the same PC means the BKPT ran. Any halt but a
+            // breakpoint halt at this PC left that BKPT unrun, so its halt stays for the caller
+            if pass_bkpt
+                && pc_before_step == pc_after_step
                 && pc_before_step
                     .try_into()
                     .is_ok_and(|pc: u64| super::cortex_m::is_bkpt_at(self, pc))
@@ -1111,11 +1171,19 @@ impl CoreDriver for Armv7m<'_> {
                 // Advance the program counter by the architecture specific byte size of the BKPT instruction.
                 pc_after_step.increment_address(2)?;
                 self.write_core_reg(self.program_counter().into(), pc_after_step)?;
+                // The BKPT was passed, so the step ended as a step
+                self.set_core_status(CoreStatus::Halted(HaltReason::Step));
             }
             self.enable_breakpoints(true)?;
         }
 
-        self.state.semihosting_command = None;
+        // Only a call the step's own halt decoded stays
+        if !matches!(
+            self.common.status,
+            CoreStatus::Halted(HaltReason::Breakpoint(BreakpointCause::Semihosting(_)))
+        ) {
+            self.state.semihosting_command = None;
+        }
 
         // The core halted again, and any PC write above was this function's own doing.
         self.state.pc_written = false;
@@ -1132,32 +1200,7 @@ impl CoreDriver for Armv7m<'_> {
 
     /// See docs on the [`CoreDriver::hw_breakpoints`] trait.
     fn hw_breakpoints(&mut self) -> Result<Vec<Option<u64>>, Error> {
-        let mut breakpoints = vec![];
-        let ctrl_reg = self.read_fp_ctrl()?;
-        let num_hw_breakpoints = fpb_units(ctrl_reg)? as usize;
-        { 0..num_hw_breakpoints }.try_for_each(|bp_unit_index| -> Result<(), Error> {
-            // FpRev1 and FpRev2 needs different decoding of the register value, but the location where we read from is the same ...
-            let reg_addr =
-                FpRev1CompX::get_mmio_address() + (bp_unit_index * size_of::<u32>()) as u64;
-            // The raw breakpoint address as read from memory.
-            let register_value = self.memory.read_word_32(reg_addr)?;
-            // The breakpoint address after it has been adjusted for FpRev 1 or 2.
-            let breakpoint: u32;
-            if register_value & 0b1 == 0b1 {
-                // We only care about `enabled` breakpoints.
-                if ctrl_reg.rev() == 0 {
-                    breakpoint = FpRev1CompX::get_breakpoint_comparator(register_value)?;
-                } else {
-                    // `fpb_units` refused the other revisions.
-                    breakpoint = FpRev2CompX::from(register_value).bpaddr() << 1;
-                }
-                breakpoints.push(Some(breakpoint as u64));
-            } else {
-                breakpoints.push(None);
-            }
-            Ok(())
-        })?;
-        Ok(breakpoints)
+        self.breakpoint_units(false)
     }
 
     fn enable_breakpoints(&mut self, state: bool) -> Result<(), Error> {

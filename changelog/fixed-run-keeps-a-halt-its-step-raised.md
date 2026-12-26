@@ -1,0 +1,1 @@
+`run` on Cortex-M steps first over a breakpoint the core halted on, or over an enabled breakpoint unit at the PC; the step turns the units off for that one instruction. `run` stays halted when that step raises a halt of its own, such as a watchpoint. A step that passes a `BKPT` reports `Step`. A step keeps only a semihosting call its own halt decoded at the new PC.
