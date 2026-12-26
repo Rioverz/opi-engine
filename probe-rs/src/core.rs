@@ -194,6 +194,15 @@ pub(crate) trait CoreDriver: CoreInterface {
         vec![]
     }
 
+    /// Turns the watchpoints this session set off and keeps them to write back. Returns
+    /// whether the session set any.
+    fn turn_off_hw_watchpoints(&mut self) -> bool {
+        false
+    }
+
+    /// Writes every watchpoint this session set back to its unit.
+    fn write_back_hw_watchpoints(&mut self) {}
+
     /// Returns `true` if hardware breakpoints are enabled, `false` otherwise.
     fn hw_breakpoints_enabled(&self) -> bool;
 
@@ -614,6 +623,21 @@ impl<'probe> Core<'probe> {
     /// the matched watchpoints are listed here.
     pub fn matched_hw_watchpoints(&self) -> Vec<u64> {
         self.inner.matched_hw_watchpoints()
+    }
+
+    /// Turns the watchpoints this session set off while code the user did not ask to
+    /// watch runs, such as a flash routine. They are kept to write back. Returns whether
+    /// the session set any.
+    pub(crate) fn turn_off_hw_watchpoints(&mut self) -> bool {
+        self.inner.turn_off_hw_watchpoints()
+    }
+
+    /// Writes every watchpoint this session set back to its unit, for example after a
+    /// reset the session did not do. A watchpoint that cannot be written is logged, and the
+    /// next equal set writes it. The flasher calls it only on a halted core, as a match
+    /// would halt the flash routine.
+    pub fn write_back_hw_watchpoints(&mut self) {
+        self.inner.write_back_hw_watchpoints()
     }
 
     /// Returns the architecture of the core.

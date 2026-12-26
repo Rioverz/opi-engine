@@ -115,6 +115,18 @@ struct MockCore {
     #[cfg(any(test, feature = "test"))]
     reset_requests: Arc<AtomicUsize>,
 
+    /// Words the mocked core holds: a read gives the word, a write to a held address replaces it.
+    #[cfg(any(test, feature = "test"))]
+    words: Arc<std::sync::Mutex<std::collections::HashMap<u64, u32>>>,
+
+    /// Every 32-bit write the mocked core received, in order.
+    #[cfg(any(test, feature = "test"))]
+    writes: Arc<std::sync::Mutex<Vec<(u64, u32)>>>,
+
+    /// Addresses whose 32-bit read fails.
+    #[cfg(any(test, feature = "test"))]
+    failing_reads: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
+
     program_binary: Option<Vec<u8>>,
     loadable_segments: Vec<LoadableSegment>,
     endianness: Endianness,
@@ -130,6 +142,13 @@ pub struct MockCoreHandles {
     pub status_reads: Arc<AtomicUsize>,
     /// Number of system-reset requests the mocked core has received.
     pub reset_requests: Arc<AtomicUsize>,
+    /// Words the mocked core holds (none by default): a read gives the word, a write to a held
+    /// address replaces it.
+    pub words: Arc<std::sync::Mutex<std::collections::HashMap<u64, u32>>>,
+    /// Every 32-bit write the mocked core received, in order.
+    pub writes: Arc<std::sync::Mutex<Vec<(u64, u32)>>>,
+    /// Addresses whose 32-bit read fails (none by default).
+    pub failing_reads: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
 }
 
 impl MockCore {
@@ -143,6 +162,12 @@ impl MockCore {
             status_reads: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test"))]
             reset_requests: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test"))]
+            words: Arc::default(),
+            #[cfg(any(test, feature = "test"))]
+            writes: Arc::default(),
+            #[cfg(any(test, feature = "test"))]
+            failing_reads: Arc::default(),
             program_binary: None,
             loadable_segments: Vec::new(),
             endianness: Endianness::Little,
@@ -208,6 +233,16 @@ impl MemoryInterface<ArmError> for &mut MockCore {
         for (offset, val) in data.iter_mut().enumerate() {
             const U32_BYTES: usize = 4;
             let address = address + (offset * U32_BYTES) as u64;
+
+            #[cfg(any(test, feature = "test"))]
+            if self.failing_reads.lock().unwrap().contains(&address) {
+                return Err(ArmError::Timeout);
+            }
+            #[cfg(any(test, feature = "test"))]
+            if let Some(&word) = self.words.lock().unwrap().get(&address) {
+                *val = word;
+                continue;
+            }
 
             match address {
                 // DHCSR
@@ -288,6 +323,14 @@ impl MemoryInterface<ArmError> for &mut MockCore {
     fn write_32(&mut self, address: u64, data: &[u32]) -> Result<(), ArmError> {
         for (i, word) in data.iter().enumerate() {
             let address = address + (i as u64 * 4);
+
+            #[cfg(any(test, feature = "test"))]
+            {
+                self.writes.lock().unwrap().push((address, *word));
+                if let Some(held) = self.words.lock().unwrap().get_mut(&address) {
+                    *held = *word;
+                }
+            }
 
             match address {
                 // DHCSR
@@ -426,6 +469,9 @@ impl FakeProbe {
             fail_status_read: core.fail_status_read.clone(),
             status_reads: core.status_reads.clone(),
             reset_requests: core.reset_requests.clone(),
+            words: core.words.clone(),
+            writes: core.writes.clone(),
+            failing_reads: core.failing_reads.clone(),
         };
         (
             FakeProbe {

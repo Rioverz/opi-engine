@@ -766,6 +766,25 @@ impl Debug for Registers {
     }
 }
 
+impl<O: Operation> Drop for ActiveFlasher<'_, '_, O> {
+    fn drop(&mut self) {
+        if !self.watchpoints_off {
+            return;
+        }
+        // A routine that failed may still run and a match would halt it, so
+        // the rows go then and a later set of the same watchpoint writes it
+        let halted = self.core.core_halted();
+        if let Ok(true) = halted {
+            self.core.write_back_hw_watchpoints();
+            return;
+        }
+        tracing::warn!("Core not halted after the flash routine ({halted:?}), watchpoints cleared");
+        if let Err(error) = self.core.clear_all_hw_watchpoints() {
+            tracing::warn!("Watchpoints not cleared after the flash routine: {error}");
+        }
+    }
+}
+
 /// An initialized flash algorithm function interface.
 pub struct ActiveFlasher<'op, 'p, O: Operation> {
     pub(super) core: Core<'op>,
@@ -775,6 +794,8 @@ pub struct ActiveFlasher<'op, 'p, O: Operation> {
     flash_algorithm: &'op FlashAlgorithm,
     read_flasher_rtt: bool,
     keep_core: bool,
+    /// Whether this flasher turned off watchpoints it must write back.
+    watchpoints_off: bool,
     _operation: PhantomData<O>,
 }
 
@@ -787,6 +808,9 @@ impl<'op, 'p, O: Operation> ActiveFlasher<'op, 'p, O> {
         keep_core: bool,
     ) -> Result<Self, FlashError> {
         let instruction_set = core.instruction_set().map_err(FlashError::Core)?;
+        // The routine runs with no watchpoint, so none halts it. This
+        // comes after the load and its reset, which write them back
+        let watchpoints_off = core.turn_off_hw_watchpoints();
 
         tracing::debug!("Preparing Flasher for operation {}", O::NAME);
         Ok(Self {
@@ -797,6 +821,7 @@ impl<'op, 'p, O: Operation> ActiveFlasher<'op, 'p, O> {
             flash_algorithm,
             read_flasher_rtt,
             keep_core,
+            watchpoints_off,
             _operation: PhantomData,
         })
     }
@@ -1672,5 +1697,137 @@ mod tests {
             .load(&mut session)
             .expect_err("a failed core status read must fail the load");
         assert!(matches!(err, FlashError::Core(_)), "got {err:?}");
+    }
+
+    // The session's watchpoints around a flash routine
+    mod watchpoints {
+        use super::super::{ActiveFlasher, Erase};
+        use crate::architecture::arm::ArmError;
+        use crate::architecture::arm::core::CortexMState;
+        use crate::architecture::arm::core::dwt_watchpoint::test_support::{
+            ADDRESS, DEMCR, DWT_CTRL, WORD, attached_armv7m, builtin_target, expect_set, function,
+        };
+        use crate::architecture::arm::core::mock::MockProbe;
+        use crate::core::CommonCoreState;
+        use crate::flashing::{FlashAlgorithm, FlashProgress};
+        use crate::{Core, CoreStatus, HaltReason, WatchpointAccess};
+
+        const TARGET: &str = "STM32H743VI";
+        // DEMCR.TRCENA, DWT_CTRL.NUMCOMP 1 and FUNCTION.MATCHED: DDI 0403E.e C1.6.5 and C1.8
+        const TRCENA: u32 = 1 << 24;
+        const ONE_COMPARATOR: u32 = 1 << 28;
+        const MATCHED: u32 = 1 << 24;
+        const WRITE: u32 = 0b0110;
+        // DHCSR and DFSR, DDI 0403E.e C1.6.1 and C1.6.2
+        const DHCSR: u64 = 0xE000_EDF0;
+        const DFSR: u64 = 0xE000_ED30;
+        const C_DEBUGEN: u32 = 1 << 0;
+        const S_HALT: u32 = 1 << 17;
+        const DFSR_HALTED: u32 = 1 << 0;
+        const DFSR_DWTTRAP: u32 = 1 << 2;
+        const DFSR_CLEAR_ALL: u32 = 0b1_1111;
+
+        // The first set: a write watchpoint on ADDRESS in unit 0
+        fn expect_first_set(probe: &mut MockProbe) {
+            probe.expected_read(DEMCR, TRCENA);
+            probe.expected_read(DWT_CTRL, ONE_COMPARATOR);
+            probe.expected_read(function(0), 0);
+            expect_set(probe, 0, ADDRESS, WRITE);
+        }
+
+        // Sets the watchpoint, then makes a flasher on the core and drops it
+        fn flash_with_watchpoint(
+            probe: MockProbe,
+            state: &mut CortexMState,
+            common: &mut CommonCoreState,
+        ) {
+            let target = builtin_target(TARGET);
+            let algorithm = FlashAlgorithm::default();
+            let mut progress = FlashProgress::empty();
+            let mut core = Core::new(&target, attached_armv7m(probe, state, common));
+            core.set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
+                .unwrap();
+
+            let flasher =
+                ActiveFlasher::<Erase>::new(core, &algorithm, &mut progress, false, false).unwrap();
+            drop(flasher);
+        }
+
+        #[test]
+        fn a_flash_turns_the_watchpoints_off_and_writes_them_back_on_a_halted_core() {
+            let mut probe = MockProbe::new(0);
+            expect_first_set(&mut probe);
+            // Off before any routine runs
+            probe.expected_write(function(0), 0);
+            // Done: the core reads halted, so the row is written back whole
+            probe.expected_read(DHCSR, C_DEBUGEN | S_HALT);
+            probe.expected_read(DFSR, DFSR_HALTED);
+            probe.expected_write(DFSR, DFSR_CLEAR_ALL);
+            probe.expected_read(DEMCR, TRCENA);
+            expect_set(&mut probe, 0, ADDRESS, WRITE);
+            let mut state = CortexMState::new();
+            let mut common = CommonCoreState::new(0);
+
+            flash_with_watchpoint(probe, &mut state, &mut common);
+        }
+
+        #[test]
+        fn after_a_flash_that_ends_on_a_running_core_the_same_set_writes_again_and_matches() {
+            // The core reads running, or its status read fails
+            for status_read_fails in [false, true] {
+                let mut probe = MockProbe::new(0);
+                expect_first_set(&mut probe);
+                probe.expected_write(function(0), 0);
+                if status_read_fails {
+                    probe.expected_error(DHCSR, true, ArmError::Timeout);
+                } else {
+                    probe.expected_read(DHCSR, C_DEBUGEN);
+                }
+                // No write-back: the rows are cleared, TRCENA first
+                probe.expected_read(DEMCR, TRCENA);
+                probe.expected_write(function(0), 0);
+                let mut state = CortexMState::new();
+                let mut common = CommonCoreState::new(0);
+                flash_with_watchpoint(probe, &mut state, &mut common);
+
+                // The same set takes unit 0 again and writes it whole
+                let mut probe = MockProbe::new(0);
+                probe.expected_read(DEMCR, TRCENA);
+                probe.expected_read(function(0), 0);
+                expect_set(&mut probe, 0, ADDRESS, WRITE);
+                // Then a write to the watched word halts the core
+                probe.expected_read(DHCSR, C_DEBUGEN | S_HALT);
+                probe.expected_read(DFSR, DFSR_DWTTRAP);
+                probe.expected_read(function(0), MATCHED | WRITE);
+                probe.expected_write(DFSR, DFSR_CLEAR_ALL);
+                let target = builtin_target(TARGET);
+                let mut core = Core::new(&target, attached_armv7m(probe, &mut state, &mut common));
+                core.set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
+                    .unwrap();
+
+                assert_eq!(
+                    core.status().unwrap(),
+                    CoreStatus::Halted(HaltReason::Watchpoint),
+                    "status read fails: {status_read_fails}"
+                );
+                assert_eq!(core.matched_hw_watchpoints(), vec![u64::from(ADDRESS)]);
+            }
+        }
+
+        #[test]
+        fn a_flash_with_no_watchpoint_makes_no_access_for_them() {
+            let probe = MockProbe::new(0);
+            let mut state = CortexMState::new();
+            let mut common = CommonCoreState::new(0);
+            let target = builtin_target(TARGET);
+            let algorithm = FlashAlgorithm::default();
+            let mut progress = FlashProgress::empty();
+            let core = Core::new(&target, attached_armv7m(probe, &mut state, &mut common));
+
+            // Nor a status read when it is dropped
+            let flasher =
+                ActiveFlasher::<Erase>::new(core, &algorithm, &mut progress, false, false).unwrap();
+            drop(flasher);
+        }
     }
 }

@@ -1,0 +1,1 @@
+A flash routine on Armv6-M and Armv7-M now runs with the session's watchpoints turned off, so a watchpoint on the routine's RAM no longer makes the flash fail. They are written back when the routine is done and the core is halted. If the core still runs then, they are cleared.
