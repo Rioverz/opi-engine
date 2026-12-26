@@ -1,5 +1,6 @@
 //! USB bulk transfer and USB serial port utilities.
 
+use super::DebugProbeError;
 use nusb::{
     Endpoint, Interface, MaybeFuture,
     transfer::{Buffer, Bulk, In, Out},
@@ -8,6 +9,41 @@ use serialport::{SerialPortType, UsbPortInfo};
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::{io, time::Duration};
+
+/// The Windows error code `ERROR_ACCESS_DENIED`.
+const WINDOWS_ACCESS_DENIED: u32 = 5;
+
+/// Returns `true` if `error` comes from nusb and says that the interface is in use, or that
+/// Windows denies access to it.
+pub(crate) fn is_busy_io(error: &io::Error) -> bool {
+    nusb_error(error).is_some_and(|e| is_busy(cfg!(windows), e.kind(), e.os_error()))
+}
+
+/// Returns the nusb error that `error` was made from.
+fn nusb_error(error: &io::Error) -> Option<&nusb::Error> {
+    error.get_ref()?.downcast_ref()
+}
+
+fn is_busy(windows: bool, kind: nusb::ErrorKind, os_error: Option<u32>) -> bool {
+    // On Windows, nusb reports the denied access of a held interface as `Other`.
+    kind == nusb::ErrorKind::Busy
+        || (windows && kind == nusb::ErrorKind::Other && os_error == Some(WINDOWS_ACCESS_DENIED))
+}
+
+/// Returns the error of a failed interface claim, made by `advise` unless the interface is busy.
+///
+/// `advise` adds driver advice, and a held interface is not a driver problem.
+pub(crate) fn claim_error(
+    error: nusb::Error,
+    advise: impl FnOnce(io::Error) -> DebugProbeError,
+) -> DebugProbeError {
+    let error = error.into();
+    if is_busy_io(&error) {
+        DebugProbeError::Usb(error)
+    } else {
+        advise(error)
+    }
+}
 
 thread_local! {
     /// The USB devices that the [`DeviceSnapshot`] of this thread holds.
@@ -489,6 +525,46 @@ mod tests {
         };
         assert!(filter.matches(&port("COM3", None, Some(255))));
         assert!(!filter.matches(&port("COM3", None, Some(0))));
+    }
+
+    #[test]
+    fn only_a_held_interface_is_busy() {
+        use nusb::ErrorKind;
+
+        for windows in [false, true] {
+            assert!(is_busy(windows, ErrorKind::Busy, None));
+            assert!(is_busy(windows, ErrorKind::Busy, Some(16)));
+
+            // Access denied means a held interface only as the Windows OS code.
+            assert_eq!(is_busy(windows, ErrorKind::Other, Some(5)), windows);
+            assert!(!is_busy(windows, ErrorKind::PermissionDenied, Some(5)));
+
+            assert!(!is_busy(windows, ErrorKind::Other, Some(31)));
+            assert!(!is_busy(windows, ErrorKind::Other, None));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claim_error_that_is_not_busy_gets_the_driver_advice() {
+        // A file that is no USB device makes nusb return an error of its own.
+        let nusb_failure = || {
+            let file = std::fs::File::open("/dev/null").unwrap();
+            nusb::Device::from_fd(file.into()).wait().unwrap_err()
+        };
+        let kind = nusb_failure().kind();
+
+        let error = io::Error::from(nusb_failure());
+        assert_eq!(nusb_error(&error).map(nusb::Error::kind), Some(kind));
+        assert!(!is_busy_io(&error));
+        assert!(!DebugProbeError::Usb(error).is_busy());
+        assert!(nusb_error(&io::ErrorKind::ResourceBusy.into()).is_none());
+
+        let advised = claim_error(nusb_failure(), |error| {
+            assert!(nusb_error(&error).is_some());
+            DebugProbeError::Other("advice".to_string())
+        });
+        assert!(matches!(advised, DebugProbeError::Other(text) if text == "advice"));
     }
 
     #[test]

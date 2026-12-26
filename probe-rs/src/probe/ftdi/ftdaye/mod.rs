@@ -14,7 +14,7 @@ use error::FtdiError;
 use tracing::{debug, trace, warn};
 
 use crate::probe::DebugProbeError;
-use crate::probe::usb_util::{BulkReadExt, BulkWriteExt};
+use crate::probe::usb_util::{BulkReadExt, BulkWriteExt, claim_error};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ChipType {
@@ -448,7 +448,7 @@ impl Device {
         let handle = handle
             .detach_and_claim_interface(intf)
             .wait()
-            .map_err(|e| open_error(e.into(), "taking control over USB device"))?;
+            .map_err(|e| claim_error(e, |e| open_error(e, "taking control over USB device")))?;
 
         tracing::debug!("Opened FTDI device: {:?}", chip_type);
 
