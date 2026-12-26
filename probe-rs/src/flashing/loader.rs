@@ -937,7 +937,7 @@ mod builtin {
             }
 
             for data in extracted_data {
-                flash_loader.add_data(data.address.into(), data.data)?;
+                flash_loader.add_data(data.address, data.data)?;
             }
 
             // get the vector_table_addr, it will be used to prepare boot.
@@ -1062,7 +1062,7 @@ mod builtin {
                     extracted_data.push(ExtractedFlashData {
                         section_names: elf_section,
                         written_skipped: skipped,
-                        address: p_paddr as u32,
+                        address: p_paddr,
                         data: section_data,
                     });
                 }
@@ -1077,7 +1077,7 @@ mod builtin {
         pub(super) section_names: Vec<String>,
         /// The sections `skip_sections` named that are written with this segment.
         pub(super) written_skipped: Vec<String>,
-        pub(super) address: u32,
+        pub(super) address: u64,
         pub(super) data: &'data [u8],
     }
 
@@ -1297,7 +1297,15 @@ impl FlashLoader {
             data.len()
         );
 
-        self.check_data_in_memory_map(address..address + data.len() as u64)?;
+        // A chunk that runs past the end of the address space lies in no region.
+        let end =
+            address
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| FlashError::NoSuitableNvm {
+                    range: address..u64::MAX,
+                    description_source: self.source.clone(),
+                })?;
+        self.check_data_in_memory_map(address..end)?;
         self.builder.add_data(address, data)
     }
 

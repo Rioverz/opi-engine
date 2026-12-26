@@ -118,6 +118,10 @@ required-features = ["test"]
 name = "clock_preserve_propagation"
 required-features = ["test"]
 
+[[test]]
+name = "elf_segment_address"
+required-features = ["test"]
+
 [[package.metadata.release.pre-release-replacements]]
 file = "../CHANGELOG.md"
 search = "## \\[Unreleased\\]"
