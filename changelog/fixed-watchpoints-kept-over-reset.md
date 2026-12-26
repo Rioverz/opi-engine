@@ -1,0 +1,1 @@
+Watchpoints on Armv6-M and Armv7-M are now written back after `reset`, `reset_and_halt` and a reset of the core's debug logic, also with no vector catch set. A watchpoint that cannot be written back stays off and does not fail the reset.

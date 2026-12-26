@@ -194,10 +194,10 @@ impl CortexMState {
         }
     }
 
-    /// Returns whether halting debug was on when the state was last updated. A halt and a vector
-    /// catch both need it.
+    /// Returns whether halting debug was on when the state was last updated. A halt, a vector
+    /// catch and a watchpoint all need it.
     fn expects_halting_debug(&self, status: CoreStatus) -> bool {
-        status.is_halted() || self.vector_catches != 0
+        status.is_halted() || self.vector_catches != 0 || !self.watchpoints.is_empty()
     }
 
     /// Forgets what a reset of the debug logic clears, except the vector catches and the

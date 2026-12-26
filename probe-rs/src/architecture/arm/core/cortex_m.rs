@@ -432,8 +432,10 @@ impl CortexMState {
             return Ok(());
         }
 
-        tracing::debug!("The debug logic of the core was reset, restoring the vector catches");
-        self.restore_vector_catches(memory)?;
+        tracing::debug!(
+            "The debug logic of the core was reset, restoring the watchpoints and the vector catches"
+        );
+        self.restore_after_reset(memory)?;
         // C_DEBUGEN comes last: while it is clear, the next status read tries again.
         enable_halting_debug(memory)?;
         self.forget_debug_state(status);
@@ -456,22 +458,34 @@ impl CortexMState {
         Ok(())
     }
 
-    /// Like [`Self::restore_vector_catches`], for a core that runs after a reset. Some cores can not
+    /// Sets again what a reset may have cleared: the watchpoints of the session first, then the
+    /// vector catches, as their restore returns early when no catch is on. A watchpoint that
+    /// cannot be written stays off and is logged, and the next equal set writes it. Only the
+    /// vector catches return an error.
+    pub(crate) fn restore_after_reset(
+        &mut self,
+        memory: &mut dyn ArmMemoryInterface,
+    ) -> Result<(), Error> {
+        super::dwt_watchpoint::write_back(memory, &mut self.watchpoints);
+        self.restore_vector_catches(memory)
+    }
+
+    /// Like [`Self::restore_after_reset`], for a core that runs after a reset. Some cores can not
     /// be accessed until other firmware starts them, so an error does not fail the reset.
-    pub(crate) fn try_restore_vector_catches(&self, memory: &mut dyn ArmMemoryInterface) {
-        if let Err(error) = self.restore_vector_catches(memory) {
+    pub(crate) fn try_restore_after_reset(&mut self, memory: &mut dyn ArmMemoryInterface) {
+        if let Err(error) = self.restore_after_reset(memory) {
             tracing::warn!("Failed to restore the vector catches after the reset: {error:?}");
         }
     }
 
-    /// Restores the vector catches before a write that sets C_DEBUGEN, which would hide a reset of
-    /// the debug logic.
+    /// Restores the vector catches and the watchpoints before a write that sets C_DEBUGEN,
+    /// which would hide a reset of the debug logic.
     pub(crate) fn check_debug_reset(
         &mut self,
         memory: &mut dyn ArmMemoryInterface,
         status: &mut CoreStatus,
     ) -> Result<(), Error> {
-        if self.vector_catches == 0 {
+        if self.vector_catches == 0 && self.watchpoints.is_empty() {
             return Ok(());
         }
         let dhcsr = Dhcsr(memory.read_word_32(Dhcsr::get_mmio_address())?);
