@@ -117,6 +117,11 @@ impl Table {
     pub(super) fn forget_matched(&mut self) {
         self.matched.clear();
     }
+
+    /// Puts back the matches of a halt, after code ran on the core
+    pub(super) fn restore_matched(&mut self, matched: Vec<u64>) {
+        self.matched = matched;
+    }
 }
 
 /// Takes the matches of a new halt. With `dwttrap`, reads FUNCTION of each

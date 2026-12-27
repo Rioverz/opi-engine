@@ -495,7 +495,7 @@ pub(super) fn restore_core(session: &mut Session, kept: &KeptCore) -> Result<(),
 
     // Last, since the register writes and the run change the cached halt reason.
     let (state, common) = cortex_m_state(session, kept.core_index)?;
-    state.restore_halt_context(common, kept.halt_context);
+    state.restore_halt_context(common, kept.halt_context.clone());
     Ok(())
 }
 
