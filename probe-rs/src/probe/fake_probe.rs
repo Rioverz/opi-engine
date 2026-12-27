@@ -136,6 +136,10 @@ struct MockCore {
     #[cfg(any(test, feature = "test"))]
     failing_reads: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
 
+    /// Addresses whose 32-bit write fails
+    #[cfg(any(test, feature = "test"))]
+    failing_writes: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
+
     /// RAM, core registers and routine runs; `None` keeps the plain mock.
     #[cfg(any(test, feature = "test"))]
     routines: Option<RoutineCore>,
@@ -162,6 +166,8 @@ pub struct MockCoreHandles {
     pub writes: Arc<std::sync::Mutex<Vec<(u64, u32)>>>,
     /// Addresses whose 32-bit read fails (none by default).
     pub failing_reads: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
+    /// Addresses whose 32-bit write fails (none by default)
+    pub failing_writes: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
 }
 
 /// One run of the mocked core that can run routines: where it started, and the
@@ -277,6 +283,8 @@ impl MockCore {
             writes: Arc::default(),
             #[cfg(any(test, feature = "test"))]
             failing_reads: Arc::default(),
+            #[cfg(any(test, feature = "test"))]
+            failing_writes: Arc::default(),
             #[cfg(any(test, feature = "test"))]
             routines: None,
             program_binary: None,
@@ -471,6 +479,9 @@ impl MemoryInterface<ArmError> for &mut MockCore {
 
             #[cfg(any(test, feature = "test"))]
             {
+                if self.failing_writes.lock().unwrap().contains(&address) {
+                    return Err(ArmError::Timeout);
+                }
                 self.writes.lock().unwrap().push((address, *word));
                 if let Some(held) = self.words.lock().unwrap().get_mut(&address) {
                     *held = *word;
@@ -652,6 +663,7 @@ impl FakeProbe {
             words: core.words.clone(),
             writes: core.writes.clone(),
             failing_reads: core.failing_reads.clone(),
+            failing_writes: core.failing_writes.clone(),
         };
         (
             FakeProbe {
