@@ -370,3 +370,55 @@ fn a_failed_write_back_leaves_only_the_catches_of_the_client() {
     }
 }
 
+#[test]
+fn an_erase_keeps_the_watchpoint_that_halted_the_core() {
+    use crate::WatchpointAccess;
+    use crate::architecture::arm::armv8m::Dhcsr;
+    use crate::architecture::arm::core::Dfsr;
+    use crate::probe::fake_probe::FakeProbe;
+
+    const WATCHED: u64 = 0x2000_0100;
+    const DWT_CTRL: u64 = 0xE000_1000;
+    const ONE_COMPARATOR: u32 = 1 << 28;
+    const FUNCTION_0: u64 = 0xE000_1028;
+    const MATCHED: u32 = 1 << 24;
+    const DFSR_DWTTRAP: u8 = 1 << 2;
+
+    let (probe, handles, _) = FakeProbe::with_mocked_core_running_routines();
+    // The attach reads the number of comparators
+    handles
+        .words
+        .lock()
+        .unwrap()
+        .insert(DWT_CTRL, ONE_COMPARATOR);
+    let mut session = probe
+        .into_probe()
+        .attach("STM32F407VG", crate::Permissions::default())
+        .unwrap();
+
+    // The core runs into the watchpoint
+    let mut core = session.core(0).unwrap();
+    core.set_hw_watchpoint(WATCHED, 4, WatchpointAccess::Write)
+        .unwrap();
+    let function = core.read_word_32(FUNCTION_0).unwrap();
+    core.write_word_32(FUNCTION_0, function | MATCHED).unwrap();
+    // As bytes, since a word written to DFSR clears its bits
+    core.write_8(Dfsr::get_mmio_address(), &[DFSR_DWTTRAP, 0, 0, 0])
+        .unwrap();
+    let mut dhcsr = Dhcsr(0);
+    dhcsr.set_c_halt(true);
+    dhcsr.set_c_debugen(true);
+    dhcsr.enable_write();
+    core.write_word_32(Dhcsr::get_mmio_address(), dhcsr.into())
+        .unwrap();
+    let on_watchpoint = CoreStatus::Halted(HaltReason::Watchpoint);
+    assert_eq!(core.status().unwrap(), on_watchpoint);
+    assert_eq!(core.matched_hw_watchpoints(), [WATCHED]);
+    drop(core);
+
+    erase_kept(&mut session).unwrap();
+
+    let mut core = session.core(0).unwrap();
+    assert_eq!(core.status().unwrap(), on_watchpoint);
+    assert_eq!(core.matched_hw_watchpoints(), [WATCHED]);
+}

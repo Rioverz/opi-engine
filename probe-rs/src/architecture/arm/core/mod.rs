@@ -138,9 +138,11 @@ impl From<Dfsr> for u32 {
 }
 
 /// The halt reason part of the Cortex-M state.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct CortexMHaltContext {
     status: CoreStatus,
+    /// The addresses of the watchpoints that matched at the halt
+    matched_watchpoints: Vec<u64>,
     pending_step: bool,
     pc_written: bool,
     semihosting_command: Option<(u32, SemihostingCommand)>,
@@ -246,6 +248,7 @@ impl CortexMState {
     pub(crate) fn halt_context(&self, common: &CommonCoreState) -> CortexMHaltContext {
         CortexMHaltContext {
             status: common.status,
+            matched_watchpoints: self.watchpoints.matched(),
             pending_step: self.pending_step,
             pc_written: self.pc_written,
             semihosting_command: self.semihosting_command,
@@ -259,6 +262,8 @@ impl CortexMState {
         context: CortexMHaltContext,
     ) {
         common.status = context.status;
+        self.watchpoints
+            .restore_matched(context.matched_watchpoints);
         self.pending_step = context.pending_step;
         self.pc_written = context.pc_written;
         self.semihosting_command = context.semihosting_command;
