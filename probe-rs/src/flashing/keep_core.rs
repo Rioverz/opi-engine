@@ -16,7 +16,7 @@ use crate::core::CommonCoreState;
 use crate::{
     Core, CoreStatus, CoreType, HaltReason, MemoryInterface, MemoryMappedRegister, Session,
 };
-use crate::{CoreRegister, RegisterId, RegisterValue, VectorCatchCondition};
+use crate::{CoreRegister, RegisterId, RegisterValue};
 
 /// A core index and the RAM its algorithms write.
 pub(super) type CoreRam = (usize, Vec<Range<u64>>);
@@ -429,6 +429,7 @@ fn give_back(
 fn prepare_core(
     core: &mut Core<'_>,
     saved: &HashMap<RegisterId, RegisterValue>,
+    demcr: u32,
 ) -> Result<(), crate::Error> {
     let registers = core.registers();
 
@@ -454,13 +455,17 @@ fn prepare_core(
         core.write_core_reg(limit, 0u32)?;
     }
 
-    core.enable_vector_catch(VectorCatchCondition::CoreReset)
+    // Straight to DEMCR, as reset_and_halt does: the catch is for this
+    // run only, so it stays out of the recorded vector catches
+    let mut demcr = Demcr(demcr);
+    demcr.set_vc_corereset(true);
+    core.write_word_32(Demcr::get_mmio_address(), demcr.into())
 }
 
 /// Writes the saved core back and resumes it if it ran.
 ///
 /// The order is RAM, registers, DEMCR and run, with the halt context last.
-pub(super) fn restore_core(session: &mut Session, kept: KeptCore) -> Result<(), FlashError> {
+pub(super) fn restore_core(session: &mut Session, kept: &KeptCore) -> Result<(), FlashError> {
     let mut core = session.core(kept.core_index).map_err(FlashError::Core)?;
     if !core.core_halted().map_err(FlashError::Core)? {
         core.halt(HALT_TIMEOUT).map_err(FlashError::Core)?;
@@ -494,7 +499,8 @@ pub(super) fn restore_core(session: &mut Session, kept: KeptCore) -> Result<(), 
     Ok(())
 }
 
-/// Restores DEMCR after a core reset during the run, which lost the registers and RAM.
+/// Restores DEMCR alone, after a reset during the run or a
+/// failed write-back
 fn restore_demcr(session: &mut Session, kept: &KeptCore) -> Result<(), FlashError> {
     session
         .core(kept.core_index)
@@ -513,9 +519,16 @@ fn restore_cores(
     let mut first_error = None;
     for kept in kept.into_iter().rev() {
         let result = if reset_during_run {
+            // TODO: if the reset cleared FP_CTRL, hw_breakpoints_enabled
+            // stays set, as reset() would clear it, not seen on a chip yet
             restore_demcr(session, &kept)
         } else {
-            restore_core(session, kept)
+            // A failed write-back must not leave the reset catch on
+            restore_core(session, &kept).inspect_err(|_| {
+                if let Err(error) = restore_demcr(session, &kept) {
+                    tracing::error!("Writing DEMCR back failed too: {error}");
+                }
+            })
         };
         if let Err(error) = result {
             tracing::error!("Writing the core back after the erase failed: {error}");
@@ -536,10 +549,10 @@ pub(super) fn with_cores_kept<T>(
         // Prepare after the push, so a failed prepare is written back too.
         let saved = save_core(session, core_index, ram).and_then(|saved| {
             kept.push(saved);
-            let registers = &kept[kept.len() - 1].dump.registers;
+            let saved = &kept[kept.len() - 1];
             session
                 .core(core_index)
-                .and_then(|mut core| prepare_core(&mut core, registers))
+                .and_then(|mut core| prepare_core(&mut core, &saved.dump.registers, saved.demcr))
                 .map_err(FlashError::Core)
         });
         if let Err(error) = saved {
