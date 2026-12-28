@@ -1,48 +1,98 @@
+//! The target side of semihosting.
+//!
+//! The server does all target access. It answers what it can itself, and sends the calls that need a
+//! host resource to the client.
+
+use std::{collections::HashMap, num::NonZeroU32, thread, time::Duration};
+
+use anyhow::bail;
 use probe_rs::{
     Core,
     semihosting::{
-        CloseRequest, FileLengthRequest, MAX_TRANSFER_LEN, OpenRequest, ReadRequest, RemoveRequest,
-        RenameRequest, SeekRequest, SemihostingCommand, WriteRequest,
+        CloseRequest, FileLengthRequest, OpenRequest, ReadRequest, SeekRequest, SemihostingCommand,
+        WriteRequest,
     },
 };
-use probe_rs_rpc::monitor::SemihostingEvent;
-#[cfg(target_family = "unix")]
-use std::os::unix::net::UnixStream;
-use std::{
-    fs::File,
-    io::{self, Read, Seek, SeekFrom, Write},
-    net::TcpStream,
-    num::NonZeroU32,
-    path::{Component, Path, PathBuf},
+use probe_rs_rpc::{
+    host_calls::{
+        FIRST_HOST_HANDLE, FileKind, HostCall, HostError, HostReply, HostRequest, HostValue,
+        MAX_CHUNK, OpenMode, STDERR_HANDLE, STDOUT_HANDLE,
+    },
+    monitor::SemihostingEvent,
 };
 
-use crate::rpc::utils::semihosting_mappings::{HostTarget, Mappings};
+use crate::rpc::{HostReplies, functions::monitor::MonitorSender};
 
-enum FileHandle {
-    Stdout,
-    Stderr,
-    File(File),
-    TcpStream(TcpStream),
-    #[cfg(target_family = "unix")]
-    UnixStream(UnixStream),
+/// A read or write, which moves one chunk with each request to the client.
+#[derive(Default)]
+struct Transfer {
+    /// The number of bytes that are done.
+    done: u32,
+    /// The length of the chunk that the client works on.
+    chunk: u32,
 }
 
-pub struct SemihostingFileManager {
-    file_handles: Vec<Option<FileHandle>>,
-    mappings: Mappings,
+impl Transfer {
+    /// Records that the client moved `moved` bytes of the chunk. Returns whether another chunk
+    /// follows.
+    fn advance(&mut self, kind: FileKind, moved: u32, total: u32) -> bool {
+        self.done += moved;
+        // A stream returns what it has. Another read could block for a long time, so only a file
+        // gets the next chunk.
+        moved == self.chunk && self.done < total && kind == FileKind::File
+    }
 }
 
-impl SemihostingFileManager {
-    pub fn new(mappings: Mappings) -> Self {
+/// A call that waits for the client.
+enum PendingCall {
+    Open {
+        request: OpenRequest,
+        path: String,
+        mode: OpenMode,
+    },
+    Close {
+        request: CloseRequest,
+    },
+    Seek {
+        request: SeekRequest,
+    },
+    FileLength {
+        request: FileLengthRequest,
+    },
+    Read {
+        request: ReadRequest,
+        transfer: Transfer,
+    },
+    Write {
+        request: WriteRequest,
+        transfer: Transfer,
+    },
+}
+
+/// Handles the semihosting calls of one monitor or test call.
+pub struct SemihostingHandler<'a> {
+    sender: &'a MonitorSender,
+    /// `None` if the client has no file mappings.
+    replies: Option<HostReplies>,
+    /// What `SYS_ERRNO` reports.
+    last_error: Option<HostError>,
+    /// The call of each core that waits for the client, with its id.
+    pending: HashMap<usize, (u64, PendingCall)>,
+}
+
+impl<'a> SemihostingHandler<'a> {
+    pub fn new(sender: &'a MonitorSender, replies: Option<HostReplies>) -> Self {
         Self {
-            file_handles: vec![],
-            mappings,
+            sender,
+            replies,
+            last_error: None,
+            pending: HashMap::new(),
         }
     }
 
-    pub fn can_handle(other: SemihostingCommand) -> bool {
+    pub fn can_handle(command: SemihostingCommand) -> bool {
         matches!(
-            other,
+            command,
             SemihostingCommand::Open(_)
                 | SemihostingCommand::Close(_)
                 | SemihostingCommand::WriteConsole(_)
@@ -52,639 +102,395 @@ impl SemihostingFileManager {
                 | SemihostingCommand::FileLength(_)
                 | SemihostingCommand::Remove(_)
                 | SemihostingCommand::Rename(_)
+                | SemihostingCommand::Errno(_)
         )
     }
 
-    pub fn handle(
+    /// Handles a command that [`Self::can_handle`] accepts. The core must stay halted while
+    /// [`Self::is_waiting`] returns `true` for it.
+    pub fn on_command(
         &mut self,
         command: SemihostingCommand,
         core: &mut Core<'_>,
-        send: &mut impl FnMut(SemihostingEvent),
     ) -> anyhow::Result<()> {
-        let mut send_output = |stream: &str, bytes: Vec<u8>| {
-            send(SemihostingEvent::Output {
+        let call = match command {
+            SemihostingCommand::Open(request) => self.on_open(request, core)?,
+            SemihostingCommand::Close(request) => self.on_close(request, core)?,
+            SemihostingCommand::Write(request) => self.on_write(request, core)?,
+            SemihostingCommand::Read(request) => self
+                .accept_host_handle("read from", request.file_handle())
+                .then(|| PendingCall::Read {
+                    request,
+                    transfer: Transfer::default(),
+                }),
+            SemihostingCommand::Seek(request) => self
+                .accept_host_handle("seek in", request.file_handle())
+                .then_some(PendingCall::Seek { request }),
+            SemihostingCommand::FileLength(request) => self
+                .accept_host_handle("read the file length of", request.file_handle())
+                .then_some(PendingCall::FileLength { request }),
+            SemihostingCommand::WriteConsole(request) => {
+                self.send_output("stdout", request.read(core)?.into_bytes());
+                None
+            }
+            SemihostingCommand::Remove(_) | SemihostingCommand::Rename(_) => {
+                tracing::warn!(
+                    "The target wanted to remove or rename a file, which is not supported."
+                );
+                self.last_error = Some(HostError::PermissionDenied);
+                None
+            }
+            SemihostingCommand::Errno(request) => {
+                request.write_errno(core, self.last_error.map_or(0, HostError::errno))?;
+                None
+            }
+            other => unreachable!("`can_handle` does not accept {other}"),
+        };
+
+        match call {
+            Some(call) => self.send_call(call, core),
+            None => Ok(()),
+        }
+    }
+
+    fn send_output(&self, stream: &str, bytes: Vec<u8>) {
+        _ = self
+            .sender
+            .send_semihosting_event(SemihostingEvent::Output {
                 stream: stream.into(),
                 bytes,
             });
-        };
+    }
 
-        match command {
-            SemihostingCommand::Open(request) => self.handle_open(core, request),
-            SemihostingCommand::Close(request) => self.handle_close(core, request),
-            SemihostingCommand::Write(request) => self.handle_write(core, request, send_output),
-            SemihostingCommand::WriteConsole(request) => {
-                send_output("stdout", request.read(core)?.into_bytes());
-                Ok(())
-            }
-            SemihostingCommand::Read(request) => self.handle_read(core, request),
-            SemihostingCommand::Seek(request) => self.handle_seek(core, request),
-            SemihostingCommand::FileLength(request) => self.handle_file_length(core, request),
-            SemihostingCommand::Remove(request) => self.handle_remove(core, request),
-            SemihostingCommand::Rename(request) => self.handle_rename(core, request),
-
-            _ => Ok(()),
+    /// Returns whether the client can answer a call on `handle`. Otherwise logs why not, and records
+    /// the error.
+    fn accept_host_handle(&mut self, action: &str, handle: u32) -> bool {
+        if console_stream(handle).is_some() {
+            tracing::warn!(
+                "Target wanted to {action} the console handle {handle}, \
+                but probe-rs does not support this operation. Continuing..."
+            );
+        } else if self.replies.is_none() {
+            tracing::warn!("Target wanted to {action} invalid file handle {handle}. Continuing...");
+        } else {
+            return true;
         }
+        self.last_error = Some(HostError::BadHandle);
+        false
     }
 
-    fn open_tt(&self, mode: &str) -> Option<FileHandle> {
-        match mode.as_bytes()[0] {
-            b'w' => Some(FileHandle::Stdout),
-            b'a' => Some(FileHandle::Stderr),
-            mode => {
-                tracing::warn!(
-                    "Target wanted to open file :tt with mode {mode}, \
-                    but probe-rs does not support this operation yet. Continuing..."
-                );
-                None
-            }
-        }
-    }
-
-    fn open_tcp_stream(&self, addr: &str) -> Option<FileHandle> {
-        TcpStream::connect(addr)
-            .inspect_err(|err| {
-                tracing::warn!(
-                    "Target wanted to open a TCP stream to {addr}, \
-                    but it failed with {err:?}. Continuing..."
-                )
-            })
-            .map(FileHandle::TcpStream)
-            .ok()
-    }
-
-    #[cfg(target_family = "unix")]
-    fn open_unix_stream(&self, path: &str) -> Option<FileHandle> {
-        UnixStream::connect(path)
-            .inspect_err(|err| {
-                tracing::warn!(
-                    "Target wanted to open an UNIX stream to {path}, \
-                    but it failed with {err:?}. Continuing..."
-                )
-            })
-            .map(FileHandle::UnixStream)
-            .ok()
-    }
-
-    #[cfg(not(target_family = "unix"))]
-    fn open_unix_stream(&self, path: &str) -> Option<FileHandle> {
-        tracing::error!(
-            "Target wanted to open an UNIX stream to {path}, \
-            but probe-rs does not support this on the current platform. Continuing..."
-        );
-        None
-    }
-
-    fn open_file(&self, path: &str, mode: &str) -> Option<FileHandle> {
-        let mut options = File::options();
-        let flags = OpenFlags::from_mode(mode)?;
-        options
-            .read(flags.read)
-            .write(flags.write)
-            .append(flags.append)
-            .truncate(flags.truncate)
-            .create(flags.create)
-            .open(path)
-            .inspect_err(|err| {
-                tracing::warn!(
-                    "Target wanted to open file {path} with mode {mode}, \
-                    but it failed with {err:?}. Continuing..."
-                )
-            })
-            .map(FileHandle::File)
-            .ok()
-    }
-
-    fn open_beneath(&self, root: &Path, path: &str, mode: &str) -> Option<FileHandle> {
-        let flags = OpenFlags::from_mode(mode)?;
-        open_beneath(root, path, flags)
-            .inspect_err(|err| {
-                tracing::warn!(
-                    "Target wanted to open file {path:?} in {} with mode {mode}, \
-                    but it failed with {err:?}. Continuing...",
-                    root.display(),
-                )
-            })
-            .map(FileHandle::File)
-            .ok()
-    }
-
-    fn handle_open(&mut self, core: &mut Core<'_>, request: OpenRequest) -> anyhow::Result<()> {
+    fn on_open(
+        &mut self,
+        request: OpenRequest,
+        core: &mut Core<'_>,
+    ) -> anyhow::Result<Option<PendingCall>> {
         if request.path_is_too_long() {
             tracing::warn!("Target wanted to open a file with a too long path. Continuing...");
-            return Ok(());
+            self.last_error = Some(HostError::NameTooLong);
+            return Ok(None);
         }
+        let Some(path) = request.path_utf8(core)? else {
+            self.last_error = Some(HostError::InvalidInput);
+            return Ok(None);
+        };
 
-        let path = request.path(core)?;
-
-        let f = if path == ":tt" {
-            self.open_tt(request.mode())
-        } else if let Some(target) = self.mappings.resolve(&path) {
-            match target {
-                HostTarget::File(path) => self.open_file(&path, request.mode()),
-                HostTarget::Beneath { root, path } => {
-                    self.open_beneath(&root, &path, request.mode())
+        if path == ":tt" {
+            let handle = match request.mode().as_bytes().first() {
+                Some(b'w') => STDOUT_HANDLE,
+                Some(b'a') => STDERR_HANDLE,
+                _ => {
+                    tracing::warn!(
+                        "Target wanted to read from :tt, \
+                        but probe-rs does not support this operation yet. Continuing..."
+                    );
+                    self.last_error = Some(HostError::InvalidInput);
+                    return Ok(None);
                 }
-                HostTarget::Tcp(addr) => self.open_tcp_stream(&addr),
-                HostTarget::Unix(path) => self.open_unix_stream(&path),
-            }
-        } else {
-            tracing::warn!(
-                "Target wanted to open file {path:?} which is not configured \
-                for access via semihosting. Continuing..."
+            };
+            let handle = NonZeroU32::new(handle).expect("a console handle is not zero");
+            request.respond_with_handle(core, handle)?;
+            return Ok(None);
+        }
+
+        if self.replies.is_none() {
+            tracing::warn!("The target wanted to open {path:?}, but no file is mapped.");
+            self.last_error = Some(HostError::NotMapped);
+            return Ok(None);
+        }
+
+        let Some(mode) = open_mode(request.mode()) else {
+            tracing::error!(
+                "Target wanted to open a file with invalid mode {}.",
+                request.mode()
             );
-            None
+            self.last_error = Some(HostError::InvalidInput);
+            return Ok(None);
         };
 
-        if let Some(f) = f {
-            self.file_handles.push(Some(f));
-            request.respond_with_handle(
-                core,
-                NonZeroU32::new(self.file_handles.len() as u32).unwrap(),
-            )?;
-        }
-
-        Ok(())
+        Ok(Some(PendingCall::Open {
+            request,
+            path,
+            mode,
+        }))
     }
 
-    fn handle_close(&mut self, core: &mut Core<'_>, request: CloseRequest) -> anyhow::Result<()> {
+    fn on_close(
+        &mut self,
+        request: CloseRequest,
+        core: &mut Core<'_>,
+    ) -> anyhow::Result<Option<PendingCall>> {
         let handle = request.file_handle();
-        if self.take_file_handle(handle).is_some() {
-            self.trim_file_handles();
+        if console_stream(handle).is_some() {
             request.success(core)?;
-        } else {
-            tracing::warn!("Target wanted to close invalid file handle {handle}. Continuing...");
+            return Ok(None);
         }
 
-        Ok(())
+        let accepted = self.accept_host_handle("close", handle);
+        Ok(accepted.then_some(PendingCall::Close { request }))
     }
 
-    fn handle_write(
+    fn on_write(
         &mut self,
-        core: &mut Core<'_>,
         request: WriteRequest,
-        mut send_output: impl FnMut(&str, Vec<u8>),
-    ) -> anyhow::Result<()> {
-        let Some((f, log)) = self.get_file_handle("write to", request.file_handle()) else {
-            return Ok(());
-        };
-
-        let buf = request.read(core)?;
-        let len = match f {
-            FileHandle::Stdout => {
-                send_output("stdout", buf.clone());
-                Some(buf.len())
-            }
-            FileHandle::Stderr => {
-                send_output("stderr", buf.clone());
-                Some(buf.len())
-            }
-            FileHandle::File(file) => log.inspect(file.write(&buf)),
-            FileHandle::TcpStream(stream) => log.inspect(stream.write(&buf)),
-            #[cfg(target_family = "unix")]
-            FileHandle::UnixStream(stream) => log.inspect(stream.write(&buf)),
-        };
-        if let Some(len) = len {
-            request.write_status(core, (request.bytes_to_write() - len as u32) as i32)?;
-        }
-
-        Ok(())
-    }
-
-    fn handle_read(&mut self, core: &mut Core<'_>, request: ReadRequest) -> anyhow::Result<()> {
-        let Some((f, log)) = self.get_file_handle("read from", request.file_handle()) else {
-            return Ok(());
-        };
-
-        let mut buf = vec![0; request.bytes_to_read().min(MAX_TRANSFER_LEN) as usize];
-        let len = match f {
-            FileHandle::File(file) => log.inspect(file.read(&mut buf)),
-            FileHandle::TcpStream(stream) => log.inspect(stream.read(&mut buf)),
-            #[cfg(target_family = "unix")]
-            FileHandle::UnixStream(stream) => log.inspect(stream.read(&mut buf)),
-            _ => {
-                log.not_supported();
-                None
-            }
-        };
-        if let Some(len) = len {
-            request.write_buffer_to_target(core, &buf[..len])?;
-        }
-
-        Ok(())
-    }
-
-    fn handle_seek(&mut self, core: &mut Core<'_>, request: SeekRequest) -> anyhow::Result<()> {
-        let Some((f, log)) = self.get_file_handle("seek in", request.file_handle()) else {
-            return Ok(());
-        };
-
-        if let FileHandle::File(file) = f {
-            let pos = SeekFrom::Start(request.position() as u64);
-            if log.inspect(file.seek(pos)).is_some() {
-                request.success(core)?;
-            }
-        } else {
-            log.not_supported();
-        }
-
-        Ok(())
-    }
-
-    fn handle_file_length(
-        &mut self,
         core: &mut Core<'_>,
-        request: FileLengthRequest,
-    ) -> anyhow::Result<()> {
-        let action = "read the file length of";
-        let Some((f, log)) = self.get_file_handle(action, request.file_handle()) else {
-            return Ok(());
+    ) -> anyhow::Result<Option<PendingCall>> {
+        let handle = request.file_handle();
+        let Some(stream) = console_stream(handle) else {
+            let accepted = self.accept_host_handle("write to", handle);
+            return Ok(accepted.then(|| PendingCall::Write {
+                request,
+                transfer: Transfer::default(),
+            }));
         };
 
-        if let FileHandle::File(file) = f {
-            if let Some(meta) = log.inspect(file.metadata()) {
-                request.write_length(core, meta.len() as i32)?;
+        let bytes = request.read(core)?;
+        let written = bytes.len() as u32;
+        self.send_output(stream, bytes);
+        request.finish(core, written)?;
+        Ok(None)
+    }
+
+    /// Returns whether the call of a core waits for the client.
+    pub fn is_waiting(&self, core_id: usize) -> bool {
+        self.pending.contains_key(&core_id)
+    }
+
+    /// Sends the next request of `call` to the client.
+    fn send_call(&mut self, mut call: PendingCall, core: &mut Core<'_>) -> anyhow::Result<()> {
+        let request = match &mut call {
+            PendingCall::Open { path, mode, .. } => HostRequest::Open {
+                path: std::mem::take(path),
+                mode: *mode,
+            },
+            // The client answers a second close of the same handle with an error.
+            PendingCall::Close { request } => HostRequest::Close {
+                handle: request.file_handle(),
+            },
+            PendingCall::Seek { request } => HostRequest::Seek {
+                handle: request.file_handle(),
+                pos: request.position(),
+            },
+            PendingCall::FileLength { request } => HostRequest::FileLength {
+                handle: request.file_handle(),
+            },
+            PendingCall::Read { request, transfer } => {
+                transfer.chunk = (request.bytes_to_read() - transfer.done).min(MAX_CHUNK);
+                HostRequest::Read {
+                    handle: request.file_handle(),
+                    len: transfer.chunk,
+                }
             }
-        } else {
-            log.not_supported();
+            PendingCall::Write { request, transfer } => {
+                let bytes = request.read_chunk(core, transfer.done, MAX_CHUNK)?;
+                transfer.chunk = bytes.len() as u32;
+                HostRequest::Write {
+                    handle: request.file_handle(),
+                    bytes,
+                }
+            }
+        };
+
+        let Some(replies) = &self.replies else {
+            bail!("A call to the client waits, but the client has no file mappings");
+        };
+        let id = replies.next_id();
+        self.pending.insert(core.id(), (id, call));
+        // A closed connection fires the cancellation token, which ends the run loop.
+        _ = self.sender.send_host_call(HostCall { id, request });
+        Ok(())
+    }
+
+    /// Writes the result of a reply to the target. A multi-chunk transfer sends its next chunk.
+    pub fn on_reply(&mut self, reply: HostReply, core: &mut Core<'_>) -> anyhow::Result<()> {
+        let core_id = core.id();
+        let Some((_, mut call)) = self.pending.remove(&core_id) else {
+            bail!("A reply came for core {core_id}, which has no pending call");
+        };
+
+        let value = match reply.result {
+            Ok(value) => value,
+            Err(error) => {
+                self.last_error = Some(error);
+                return finish_with_progress(&call, core);
+            }
+        };
+
+        let more = self.on_value(&mut call, value, core)?;
+        if more {
+            self.send_call(call, core)?;
         }
-
         Ok(())
     }
 
-    fn handle_remove(&mut self, core: &mut Core<'_>, request: RemoveRequest) -> anyhow::Result<()> {
-        let path = request.path(core)?;
-
-        tracing::warn!(
-            "Target wanted to remove file {path:?}, \
-            but probe-rs does not support this operation yet. Continuing..."
-        );
-
-        Ok(())
-    }
-
-    fn handle_rename(&mut self, core: &mut Core<'_>, request: RenameRequest) -> anyhow::Result<()> {
-        let from_path = request.from_path(core)?;
-        let to_path = request.to_path(core)?;
-
-        tracing::warn!(
-            "Target wanted to rename file {from_path:?} to {to_path:?}, \
-            but probe-rs does not support this operation yet. Continuing..."
-        );
-
-        Ok(())
-    }
-
-    fn get_file_handle_entry(&mut self, handle: u32) -> Option<&mut Option<FileHandle>> {
-        self.file_handles.get_mut((handle as usize).checked_sub(1)?)
-    }
-
-    fn take_file_handle(&mut self, handle: u32) -> Option<FileHandle> {
-        self.get_file_handle_entry(handle)
-            .and_then(|inner| inner.take())
-    }
-
-    fn get_file_handle(
+    /// Writes a value from the client to the target. Returns whether the call needs another chunk.
+    fn on_value(
         &mut self,
-        action: &'static str,
-        handle: u32,
-    ) -> Option<(&mut FileHandle, FileHandleLog)> {
-        let Some(Some(file_handle)) = self.get_file_handle_entry(handle) else {
-            tracing::warn!("Target wanted to {action} invalid file handle {handle}. Continuing...");
+        call: &mut PendingCall,
+        value: HostValue,
+        core: &mut Core<'_>,
+    ) -> anyhow::Result<bool> {
+        match (call, value) {
+            (PendingCall::Open { request, .. }, HostValue::Opened { handle }) => {
+                let Some(handle) = host_handle(handle) else {
+                    bail!("The client opened a file with the invalid handle {handle}");
+                };
+                request.respond_with_handle(core, handle)?;
+            }
+            (PendingCall::Close { request }, HostValue::Done) => request.success(core)?,
+            (PendingCall::Seek { request }, HostValue::Done) => request.success(core)?,
+            (PendingCall::FileLength { request }, HostValue::Length(length)) => {
+                // A larger value does not fit the return value, which then looks like an error.
+                match i32::try_from(length) {
+                    Ok(length) => request.write_length(core, length)?,
+                    Err(_) => self.last_error = Some(HostError::InvalidInput),
+                }
+            }
+            (PendingCall::Read { request, transfer }, HostValue::Read { kind, bytes }) => {
+                if bytes.len() > transfer.chunk as usize {
+                    bail!("The client sent more data than the target asked for");
+                }
+                request.write_chunk_to_target(core, transfer.done, &bytes)?;
+                if transfer.advance(kind, bytes.len() as u32, request.bytes_to_read()) {
+                    return Ok(true);
+                }
+                request.finish(core, transfer.done)?;
+            }
+            (PendingCall::Write { request, transfer }, HostValue::Written { kind, count }) => {
+                if count > transfer.chunk {
+                    bail!("The client wrote more data than the target sent");
+                }
+                if transfer.advance(kind, count, request.bytes_to_write()) {
+                    return Ok(true);
+                }
+                request.finish(core, transfer.done)?;
+            }
+            _ => bail!("The client sent a wrong reply"),
+        }
+        Ok(false)
+    }
+
+    /// The call of a core ends without a reply. The core runs after this.
+    pub fn abort_pending(&mut self, core: &mut Core<'_>) -> anyhow::Result<()> {
+        self.last_error = Some(HostError::Interrupted);
+        match self.pending.remove(&core.id()) {
+            Some((_, call)) => finish_with_progress(&call, core),
+            None => Ok(()),
+        }
+    }
+
+    /// Forgets the call of a core. Its reply is stale after this.
+    pub fn forget(&mut self, core_id: usize) {
+        self.pending.remove(&core_id);
+    }
+
+    /// Waits for a reply for at most `timeout`. Returns the reply with its core. Drops a stale
+    /// reply, for example to a call that ended early.
+    pub fn wait(&mut self, timeout: Duration) -> Option<(usize, HostReply)> {
+        let Some(replies) = &self.replies else {
+            thread::sleep(timeout);
             return None;
         };
-
-        let variant = match file_handle {
-            FileHandle::Stdout => "stdout",
-            FileHandle::Stderr => "stderr",
-            FileHandle::File(_) => "file",
-            FileHandle::TcpStream(_) => "TCP stream",
-            #[cfg(target_family = "unix")]
-            FileHandle::UnixStream(_) => "UNIX stream",
-        };
-
-        Some((
-            file_handle,
-            FileHandleLog {
-                action,
-                handle,
-                variant,
-            },
-        ))
+        let reply = replies.receiver().recv_timeout(timeout).ok()?;
+        let (core_id, _) = self.pending.iter().find(|(_, (id, _))| *id == reply.id)?;
+        Some((*core_id, reply))
     }
+}
 
-    fn trim_file_handles(&mut self) {
-        while let Some(None) = self.file_handles.last() {
-            self.file_handles.pop();
+/// Reports a partial transfer. Otherwise the return value stays -1, from the decode of the command.
+fn finish_with_progress(call: &PendingCall, core: &mut Core<'_>) -> anyhow::Result<()> {
+    match call {
+        PendingCall::Read { request, transfer } if transfer.done > 0 => {
+            request.finish(core, transfer.done)?
         }
-    }
-}
-
-/// How to open a file for a semihosting mode.
-struct OpenFlags {
-    read: bool,
-    write: bool,
-    append: bool,
-    truncate: bool,
-    create: bool,
-}
-
-impl OpenFlags {
-    fn from_mode(mode: &str) -> Option<Self> {
-        let (read, write, append, truncate, create) = match mode {
-            "r" | "rb" => (true, false, false, false, false),
-            "r+" | "r+b" => (true, true, false, false, false),
-            "w" | "wb" => (false, true, false, true, true),
-            "w+" | "w+b" => (true, true, false, true, true),
-            "a" | "ab" => (false, false, true, false, true),
-            "a+" | "a+b" => (true, false, true, false, true),
-            mode => {
-                tracing::error!("Target wanted to open a file with invalid mode {mode}.");
-                return None;
-            }
-        };
-
-        Some(Self {
-            read,
-            write,
-            append,
-            truncate,
-            create,
-        })
-    }
-}
-
-/// Opens a regular file beneath `root`.
-fn open_beneath(root: &Path, path: &str, flags: OpenFlags) -> io::Result<File> {
-    let path = resolve_beneath(root, path)?;
-
-    let file = File::options()
-        .read(flags.read)
-        .write(flags.write)
-        .append(flags.append)
-        .truncate(flags.truncate)
-        .create(flags.create)
-        .open(path)?;
-    // `resolve_beneath` checked the path, but another process can replace the file before the open.
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("not a regular file"));
-    }
-
-    Ok(file)
-}
-
-/// Returns the path of `path` beneath `root`. A symbolic link cannot lead out of `root`.
-///
-/// The open comes after this check, and `w` truncates at the open, so the check cannot use the open
-/// file. Semihosting has no call that creates a link or renames a file, so the target cannot change
-/// a link between the check and the open.
-fn resolve_beneath(root: &Path, path: &str) -> io::Result<PathBuf> {
-    let root = root.canonicalize()?;
-
-    let mut resolved = root.clone();
-    for component in Path::new(path).components() {
-        let Component::Normal(name) = component else {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the path leaves the root",
-            ));
-        };
-        resolved.push(name);
-
-        match std::fs::symlink_metadata(&resolved) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                // This also refuses a dangling link, which an open could use to create a file
-                // outside of the root.
-                resolved = resolved.canonicalize()?;
-                if !resolved.starts_with(&root) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "a symbolic link leaves the root",
-                    ));
-                }
-            }
-            Ok(_) => {}
-            // A new file. The open fails if a parent directory is missing.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+        PendingCall::Write { request, transfer } if transfer.done > 0 => {
+            request.finish(core, transfer.done)?
         }
+        _ => {}
     }
+    Ok(())
+}
 
-    // Opening a device can have an effect before the open file can be checked. For example, a
-    // serial port can reset a board.
-    match std::fs::metadata(&resolved) {
-        Ok(metadata) if !metadata.is_file() => Err(io::Error::other("not a regular file")),
-        Ok(_) => Ok(resolved),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(resolved),
-        Err(error) => Err(error),
+fn console_stream(handle: u32) -> Option<&'static str> {
+    match handle {
+        STDOUT_HANDLE => Some("stdout"),
+        STDERR_HANDLE => Some("stderr"),
+        _ => None,
     }
 }
 
-struct FileHandleLog {
-    action: &'static str,
-    handle: u32,
-    variant: &'static str,
+/// Checks a handle that the client chose. The target must not take it for the console or an error.
+fn host_handle(handle: u32) -> Option<NonZeroU32> {
+    let valid = (FIRST_HOST_HANDLE..=i32::MAX as u32).contains(&handle);
+    NonZeroU32::new(handle).filter(|_| valid)
 }
 
-impl FileHandleLog {
-    fn not_supported(&self) {
-        self.warn("probe-rs does not support this operation")
-    }
-
-    fn inspect<T>(&self, result: std::io::Result<T>) -> Option<T> {
-        result
-            .inspect_err(|err| {
-                self.warn(&format!("it failed with {err:?}"));
-            })
-            .ok()
-    }
-
-    fn warn(&self, reason: &str) {
-        tracing::warn!(
-            "Target wanted to {action} file handle {handle} ({variant}), \
-            but {reason}. Continuing...",
-            action = self.action,
-            handle = self.handle,
-            variant = self.variant,
-        );
-    }
+fn open_mode(mode: &str) -> Option<OpenMode> {
+    Some(match mode {
+        "r" | "rb" => OpenMode::Read,
+        "r+" | "r+b" => OpenMode::ReadUpdate,
+        "w" | "wb" => OpenMode::Write,
+        "w+" | "w+b" => OpenMode::WriteUpdate,
+        "a" | "ab" => OpenMode::Append,
+        "a+" | "a+b" => OpenMode::AppendUpdate,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
 
-    const CONTENTS: &[u8] = b"0123456789";
-    const APPENDED: &[u8] = b"0123456789ab";
-
-    struct TestFile {
-        _dir: tempfile::TempDir,
-        path: PathBuf,
-    }
-
-    impl TestFile {
-        fn new() -> Self {
-            let dir = tempfile::TempDir::new().unwrap();
-            let path = dir.path().join("semihosting.txt");
-            std::fs::write(&path, CONTENTS).unwrap();
-
-            TestFile { _dir: dir, path }
+    #[test]
+    fn a_client_handle_cannot_look_like_the_console_or_an_error() {
+        for handle in [
+            0,
+            STDOUT_HANDLE,
+            STDERR_HANDLE,
+            i32::MAX as u32 + 1,
+            u32::MAX,
+        ] {
+            assert_eq!(host_handle(handle), None, "{handle}");
         }
-
-        fn open(&self, mode: &str) -> Option<File> {
-            let manager = SemihostingFileManager::new(Mappings::default());
-            match manager.open_file(self.path.to_str().unwrap(), mode)? {
-                FileHandle::File(file) => Some(file),
-                _ => panic!("open_file did not return a file"),
-            }
-        }
-
-        fn contents(&self) -> Vec<u8> {
-            std::fs::read(&self.path).unwrap()
+        for handle in [FIRST_HOST_HANDLE, i32::MAX as u32] {
+            assert_eq!(host_handle(handle).map(NonZeroU32::get), Some(handle));
         }
     }
 
-    fn flags(mode: &str) -> OpenFlags {
-        OpenFlags::from_mode(mode).unwrap()
-    }
-
-    /// Creates a directory with `root/` and `outside.txt` next to each other.
-    #[cfg(unix)]
-    fn root_with_outside_file() -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let dir = tempfile::TempDir::new().unwrap();
-        let root = dir.path().join("root");
-        std::fs::create_dir(&root).unwrap();
-        let outside = dir.path().join("outside.txt");
-        std::fs::write(&outside, CONTENTS).unwrap();
-        (dir, root, outside)
+    #[test]
+    fn only_a_full_chunk_of_a_file_gets_another_chunk() {
+        for (kind, moved, more) in [
+            (FileKind::File, 10, true),
+            (FileKind::File, 9, false),
+            (FileKind::Stream, 10, false),
+        ] {
+            let mut transfer = Transfer { done: 0, chunk: 10 };
+            assert_eq!(transfer.advance(kind, moved, 20), more, "{kind:?} {moved}");
+        }
     }
 
     #[test]
-    fn open_beneath_refuses_a_path_that_leaves_the_root() {
-        let dir = tempfile::TempDir::new().unwrap();
-
-        assert!(open_beneath(dir.path(), "../outside.txt", flags("w")).is_err());
-        assert!(!dir.path().parent().unwrap().join("outside.txt").exists());
-    }
-
-    #[test]
-    fn open_beneath_creates_and_reads_files() {
-        let dir = tempfile::TempDir::new().unwrap();
-
-        let mut file = open_beneath(dir.path(), "new.txt", flags("w")).unwrap();
-        file.write_all(CONTENTS).unwrap();
-        drop(file);
-
-        let mut read_back = Vec::new();
-        open_beneath(dir.path(), "new.txt", flags("r"))
-            .unwrap()
-            .read_to_end(&mut read_back)
-            .unwrap();
-        assert_eq!(read_back, CONTENTS);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_symlink_at_the_last_component_cannot_leave_the_root() {
-        let (_dir, root, outside) = root_with_outside_file();
-        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
-
-        assert!(open_beneath(&root, "link", flags("w")).is_err());
-        assert_eq!(std::fs::read(&outside).unwrap(), CONTENTS);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_dangling_symlink_cannot_create_a_file_outside_the_root() {
-        let (dir, root, _outside) = root_with_outside_file();
-        let created = dir.path().join("created.txt");
-        std::os::unix::fs::symlink(&created, root.join("link")).unwrap();
-
-        assert!(open_beneath(&root, "link", flags("w")).is_err());
-        assert!(!created.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_symlink_at_a_parent_component_cannot_leave_the_root() {
-        let (dir, root, _outside) = root_with_outside_file();
-        std::os::unix::fs::symlink(dir.path(), root.join("link")).unwrap();
-
-        assert!(open_beneath(&root, "link/outside.txt", flags("r")).is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_symlink_inside_the_root_works() {
-        let (_dir, root, _outside) = root_with_outside_file();
-        std::fs::write(root.join("file.txt"), CONTENTS).unwrap();
-        std::os::unix::fs::symlink("file.txt", root.join("link")).unwrap();
-
-        assert!(open_beneath(&root, "link", flags("r")).is_ok());
-    }
-
-    #[test]
-    fn open_beneath_refuses_a_directory_before_the_open() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::create_dir(dir.path().join("sub")).unwrap();
-
-        assert!(resolve_beneath(dir.path(), "sub").is_err());
-    }
-
-    #[test]
-    fn handle_zero_is_invalid() {
-        let mut manager = SemihostingFileManager::new(Mappings::default());
-
-        assert!(manager.get_file_handle("read from", 0).is_none());
-        assert!(manager.take_file_handle(0).is_none());
-    }
-
-    #[test]
-    fn read_does_not_truncate() {
-        let file = TestFile::new();
-        let handle = file.open("r").expect("mode r failed to open the file");
-        drop(handle);
-
-        assert_eq!(file.contents(), CONTENTS);
-    }
-
-    #[test]
-    fn read_update_does_not_truncate() {
-        let file = TestFile::new();
-        let mut handle = file.open("r+").expect("mode r+ failed to open the file");
-
-        let mut read_back = Vec::new();
-        handle.read_to_end(&mut read_back).unwrap();
-
-        assert_eq!(read_back, CONTENTS);
-        assert_eq!(file.contents(), CONTENTS);
-    }
-
-    #[test]
-    fn write_truncates() {
-        let file = TestFile::new();
-        let handle = file.open("w").expect("mode w failed to open the file");
-        drop(handle);
-
-        assert_eq!(file.contents(), b"".as_slice());
-    }
-
-    #[test]
-    fn append_writes_to_the_end() {
-        let file = TestFile::new();
-        let mut handle = file.open("a").expect("mode a failed to open the file");
-        handle.write_all(b"ab").unwrap();
-        drop(handle);
-
-        assert_eq!(file.contents(), APPENDED);
-    }
-
-    #[test]
-    fn append_update_writes_to_the_end() {
-        let file = TestFile::new();
-        let mut handle = file.open("a+").expect("mode a+ failed to open the file");
-        handle.write_all(b"ab").unwrap();
-        drop(handle);
-
-        assert_eq!(file.contents(), APPENDED);
+    fn an_unknown_mode_has_no_value() {
+        assert_eq!(open_mode("r+b"), Some(OpenMode::ReadUpdate));
+        assert_eq!(open_mode("unknown"), None);
     }
 }

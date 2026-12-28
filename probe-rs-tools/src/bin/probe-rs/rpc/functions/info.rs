@@ -42,7 +42,7 @@ use probe_rs_rpc::info::{
 use probe_rs_rpc::{NoResponse, TargetInfoDataTopic, probe::WireProtocol};
 use probe_rs_target::ScanChainElement;
 
-use crate::rpc::functions::chip::convert::to_wire_memory_region;
+use crate::rpc::functions::chip::convert::{sector_groups, to_wire_memory_region};
 use crate::rpc::functions::core_ops::convert::to_wire_core_type;
 use crate::rpc::functions::probe::convert::from_wire_protocol;
 use crate::{
@@ -84,43 +84,37 @@ pub async fn target_metadata(
 /// more than the flash the target has, and GDB ignores a memory map with overlapping regions.
 fn wire_flash_sectors(target: &probe_rs::Target) -> Vec<WireFlashSector> {
     use probe_rs::config::MemoryRegion;
+    use probe_rs::flashing::FlashLoader;
     use std::collections::BTreeMap;
     use std::collections::btree_map::Entry;
 
     let mut regions = BTreeMap::new();
-    for algo in target.flash_algorithms.iter() {
-        let start = algo.flash_properties.address_range.start;
-        let end = algo.flash_properties.address_range.end;
-
-        let windows = target
-            .memory_map
-            .iter()
-            .filter_map(|region| match region {
-                MemoryRegion::Nvm(nvm) => {
-                    let window = nvm.range.start.max(start)..nvm.range.end.min(end);
-                    (window.start < window.end).then_some(window)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-
-        let mut sectors = algo.flash_properties.sectors.clone();
-        sectors.sort_by_key(|s| s.address);
-        sectors.push(probe_rs::config::SectorDescription {
-            size: 0,
-            address: end - start,
+    for nvm in target
+        .memory_map
+        .iter()
+        .filter_map(MemoryRegion::as_nvm_region)
+    {
+        // A region gets the sectors of the algorithm that the flash loader uses for it, or of
+        // all algorithms when the loader does not select one.
+        let loader_algo = nvm.cores.first().and_then(|core| {
+            FlashLoader::get_flash_algorithm_for_region(nvm, target, core, &[]).ok()
         });
-        for (current, next) in sectors.iter().zip(sectors.iter().skip(1)) {
-            for window in &windows {
-                let sector_start = (start + current.address).max(window.start);
-                let sector_end = (start + next.address).min(window.end);
+        let algos = match loader_algo {
+            Some(algo) => std::slice::from_ref(algo),
+            None => target.flash_algorithms.as_slice(),
+        };
+
+        for algo in algos {
+            for group in sector_groups(algo) {
+                let sector_start = group.start.max(nvm.range.start);
+                let sector_end = (group.start + group.length).min(nvm.range.end);
                 if sector_start >= sector_end {
                     continue;
                 }
                 let sector = WireFlashSector {
                     start: sector_start,
                     length: sector_end - sector_start,
-                    blocksize: current.size,
+                    blocksize: group.blocksize,
                 };
                 match regions.entry(sector.start) {
                     Entry::Vacant(e) => {
@@ -343,12 +337,13 @@ impl TapKind {
     fn classify(tap: &JtagTapInfo) -> Self {
         let designer = tap.idcode.map(idcode_designer);
 
-        // ADIv5 and ADIv6 set the IR length of a JTAG-DP to 4. The RISC-V and Xtensa TAPs that
+        // ADIv5 and ADIv6 set the IR length of a JTAG-DP to 4. SoC-600 can use 8, which other TAPs,
+        // such as FPGAs, also use, so it needs an Arm IDCODE. The RISC-V and Xtensa TAPs that
         // probe-rs supports have an IR length of 5. The RISC-V DTM instructions do other things
         // on other TAPs, for example they start the configuration of a Xilinx FPGA.
         match (tap.ir_len, designer) {
             (_, Some(JEP_ST)) => Self::Unsupported,
-            (4, _) => Self::Arm,
+            (4, _) | (8, Some(JEP_ARM)) => Self::Arm,
             (5, Some(JEP_TENSILICA)) => Self::Xtensa,
             (5, Some(_)) => Self::Riscv,
             (5, None) => Self::RiscvOrXtensa,
@@ -360,6 +355,7 @@ impl TapKind {
 /// STM32 and GD32 devices put a boundary-scan TAP with this designer next to the JTAG-DP.
 const JEP_ST: JEP106Code = JEP106Code::new(0, 0x20);
 const JEP_TENSILICA: JEP106Code = JEP106Code::new(4, 0x72);
+const JEP_ARM: JEP106Code = JEP106Code::new(4, 0x3b);
 
 fn idcode_designer(idcode: u32) -> JEP106Code {
     let manufacturer = (idcode >> 1) & 0x7ff;
@@ -1256,7 +1252,7 @@ pub(crate) mod convert {
 
 #[cfg(test)]
 mod tests {
-    use super::{JEP_ST, JEP_TENSILICA, JtagTapInfo, TapKind, wire_flash_sectors};
+    use super::{JEP_ARM, JEP_ST, JEP_TENSILICA, JtagTapInfo, TapKind, wire_flash_sectors};
     use probe_rs::config::Registry;
 
     fn kind(ir_len: u8, idcode: Option<u32>) -> TapKind {
@@ -1267,6 +1263,7 @@ mod tests {
     fn jep_codes() {
         assert_eq!(JEP_ST.get(), Some("STMicroelectronics"));
         assert_eq!(JEP_TENSILICA.get(), Some("Tensilica"));
+        assert_eq!(JEP_ARM.get(), Some("ARM Ltd"));
     }
 
     #[test]
@@ -1283,7 +1280,11 @@ mod tests {
         assert_eq!(kind(5, Some(0x0641_3041)), TapKind::Unsupported);
         // Xilinx Zynq-7000 PL
         assert_eq!(kind(6, Some(0x0372_7093)), TapKind::Unsupported);
+        // SoC-600 JTAG-DP of PSOC Control C3
+        assert_eq!(kind(8, Some(0x6ba0_7477)), TapKind::Arm);
         assert_eq!(kind(8, None), TapKind::Unsupported);
+        // 8-bit IR, non-Arm IDCODE
+        assert_eq!(kind(8, Some(0x4111_1043)), TapKind::Unsupported);
     }
 
     fn flash_sectors(target: &str) -> Vec<(u64, u64, u64)> {
@@ -1311,6 +1312,16 @@ mod tests {
         assert_eq!(
             flash_sectors("SF32LB52"),
             [(0x1200_0000, 0x0E00_0000, 0x1_0000)]
+        );
+    }
+
+    #[test]
+    fn flash_sectors_follow_loader_algorithm() {
+        // Two algorithms start at 0x6000_0000: the default one covers the 64 MiB region in
+        // 256 KiB sectors, the other one only 8 MiB of it in 4 KiB sectors.
+        assert_eq!(
+            flash_sectors("MIMXRT1052DVL6B"),
+            [(0x6000_0000, 0x0400_0000, 0x4_0000)]
         );
     }
 }

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CoreStatus, HaltReason,
-    core::{BreakpointCause, RegisterValue},
+    core::{BreakpointCause, CommonCoreState, RegisterValue},
     memory_mapped_bitfield_register,
     semihosting::SemihostingCommand,
 };
@@ -98,6 +98,10 @@ impl Dfsr {
             // even if other reasons are possible as well.
             if self.bkpt() {
                 HaltReason::Breakpoint(BreakpointCause::Unknown)
+            } else if self.dwttrap() {
+                // A watchpoint, also when a step, a halt request or a vector catch
+                // came at the same time
+                HaltReason::Watchpoint
             } else {
                 HaltReason::Multiple
             }
@@ -134,9 +138,11 @@ impl From<Dfsr> for u32 {
 }
 
 /// The halt reason part of the Cortex-M state.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct CortexMHaltContext {
-    current_state: CoreStatus,
+    status: CoreStatus,
+    /// The addresses of the watchpoints that matched at the halt
+    matched_watchpoints: Vec<u64>,
     pending_step: bool,
     pc_written: bool,
     semihosting_command: Option<(u32, SemihostingCommand)>,
@@ -151,23 +157,29 @@ pub struct CortexMState {
 
     hw_breakpoints_enabled: bool,
 
-    current_state: CoreStatus,
-
     fp_present: bool,
 
     /// The semihosting command that was decoded last, and its program counter
     semihosting_command: Option<(u32, SemihostingCommand)>,
 
-    /// Set after issuing `C_STEP` until `CoreInterface::status()` reads the halt from DFSR.
+    /// Set after issuing `C_STEP` until `CoreDriver::status()` reads the halt from DFSR.
     /// Cortex-M DFSR.HALTED is set for halt requests from both `C_HALT` and `C_STEP`, but it cannot
     /// be determined from registers alone which was the cause.
-    /// `pending_step` tracks whether we're waiting for a step so that `CoreInterface::status()`
+    /// `pending_step` tracks whether we're waiting for a step so that `CoreDriver::status()`
     /// can return `HaltReason::Step` instead of `HaltReason::Request` if a step was pending.
     pending_step: bool,
 
     /// Whether the PC was written since we last halted. Used to avoid stepping over a
     /// breakpoint the core is no longer sitting on.
     pc_written: bool,
+
+    /// The DEMCR bits of the vector catches that are on, to set them again after a reset that
+    /// clears them.
+    vector_catches: u32,
+
+    /// The watchpoints this session set. A reset of the debug logic keeps
+    /// them, like the vector catches.
+    pub(super) watchpoints: dwt_watchpoint::Table,
 }
 
 impl CortexMState {
@@ -175,12 +187,30 @@ impl CortexMState {
         Self {
             initialized: false,
             hw_breakpoints_enabled: false,
-            current_state: CoreStatus::Unknown,
             fp_present: false,
             semihosting_command: None,
             pending_step: false,
             pc_written: false,
+            vector_catches: 0,
+            watchpoints: dwt_watchpoint::Table::default(),
         }
+    }
+
+    /// Returns whether halting debug was on when the state was last updated. A halt, a vector
+    /// catch and a watchpoint all need it.
+    fn expects_halting_debug(&self, status: CoreStatus) -> bool {
+        status.is_halted() || self.vector_catches != 0 || !self.watchpoints.is_empty()
+    }
+
+    /// Forgets what a reset of the debug logic clears, except the vector catches and the
+    /// watchpoints the session set. The matches of the last halt are forgotten.
+    fn forget_debug_state(&mut self, status: &mut CoreStatus) {
+        self.watchpoints.forget_matched();
+        self.hw_breakpoints_enabled = false;
+        *status = CoreStatus::Unknown;
+        self.semihosting_command = None;
+        self.pending_step = false;
+        self.pc_written = false;
     }
 
     pub(crate) fn begin_step(&mut self) {
@@ -215,9 +245,10 @@ impl CortexMState {
     }
 
     /// Returns the cached halt reason and step flags, to put back after code ran.
-    pub(crate) fn halt_context(&self) -> CortexMHaltContext {
+    pub(crate) fn halt_context(&self, common: &CommonCoreState) -> CortexMHaltContext {
         CortexMHaltContext {
-            current_state: self.current_state,
+            status: common.status,
+            matched_watchpoints: self.watchpoints.matched(),
             pending_step: self.pending_step,
             pc_written: self.pc_written,
             semihosting_command: self.semihosting_command,
@@ -225,8 +256,14 @@ impl CortexMState {
     }
 
     /// Puts back a halt context taken earlier.
-    pub(crate) fn restore_halt_context(&mut self, context: CortexMHaltContext) {
-        self.current_state = context.current_state;
+    pub(crate) fn restore_halt_context(
+        &mut self,
+        common: &mut CommonCoreState,
+        context: CortexMHaltContext,
+    ) {
+        common.status = context.status;
+        self.watchpoints
+            .restore_matched(context.matched_watchpoints);
         self.pending_step = context.pending_step;
         self.pc_written = context.pc_written;
         self.semihosting_command = context.semihosting_command;
@@ -239,8 +276,6 @@ impl CortexMState {
 #[derive(Debug)]
 pub struct CortexARState {
     initialized: bool,
-
-    current_state: CoreStatus,
 
     // Is the core currently in a 64-bit mode?
     is_64_bit: bool,
@@ -262,7 +297,6 @@ impl CortexARState {
     pub(crate) fn new() -> Self {
         Self {
             initialized: false,
-            current_state: CoreStatus::Unknown,
             is_64_bit: false,
             register_cache: vec![],
             fp_reg_count: 0,

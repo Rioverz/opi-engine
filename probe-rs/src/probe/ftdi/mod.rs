@@ -26,7 +26,7 @@ use crate::{
     },
 };
 use bitvec::prelude::*;
-use nusb::{DeviceInfo, MaybeFuture};
+use nusb::DeviceInfo;
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
@@ -375,8 +375,7 @@ impl ProbeFactory for FtdiProbeFactory {
             ));
         };
 
-        let devices = nusb::list_devices()
-            .wait()
+        let devices = crate::probe::usb_util::list_usb_devices()
             .map_err(|e| DebugProbeError::from(FtdiError::Usb(e.into())))?;
 
         let mut probes = devices
@@ -407,30 +406,35 @@ impl ProbeFactory for FtdiProbeFactory {
     }
 
     fn list_probes_filtered(&self, selector: Option<&DebugProbeSelector>) -> Vec<ProbeListItem> {
-        // FTDI probes are enumerated as one entry per USB device. The interface/channel
-        // (A/B/C/D) is not stored in DebugProbeInfo; it is a runtime selection passed
-        // through to open(). The default list_probes_filtered() filters by interface,
-        // which causes "no probe found" when the user specifies e.g. `--probe VID:PID-1`
-        // to select Channel B on an FT2232H, because interface is always None in the
-        // listed entries.
-        //
-        // So match as the default does, but ignoring interface.
-        let selector = selector.map(|selector| match selector {
-            DebugProbeSelector::Usb(selector) => DebugProbeSelector::Usb(UsbSelector {
-                interface: None,
-                ..selector.clone()
-            }),
-            selector => selector.clone(),
-        });
-        self.list_probes()
-            .into_iter()
-            .filter(|probe| {
-                selector
-                    .as_ref()
-                    .is_none_or(|s| s.matches_probe(&probe.info))
-            })
-            .collect()
+        match selector {
+            Some(selector) => select_channel(self.list_probes(), selector),
+            None => self.list_probes(),
+        }
     }
+}
+
+/// Returns the `probes` that `selector` selects, with the interface of the selector.
+///
+/// The probes have one entry for each USB device, without an interface. The interface selects the
+/// channel (A/B/C/D) when the probe opens.
+fn select_channel(
+    mut probes: Vec<ProbeListItem>,
+    selector: &DebugProbeSelector,
+) -> Vec<ProbeListItem> {
+    let DebugProbeSelector::Usb(selector) = selector else {
+        return vec![];
+    };
+    let any_channel = UsbSelector {
+        interface: None,
+        ..selector.clone()
+    };
+    probes.retain(|probe| any_channel.matches_probe(&probe.info));
+    for probe in &mut probes {
+        if let ProbeTransport::Usb(usb) = &mut probe.info.transport {
+            usb.interface = selector.interface;
+        }
+    }
+    probes
 }
 
 /// Driver settings of an FTDI probe.
@@ -875,7 +879,7 @@ fn get_device_info(device: &DeviceInfo) -> Option<ProbeListItem> {
 
 #[tracing::instrument(skip_all)]
 fn list_ftdi_devices() -> Vec<ProbeListItem> {
-    match nusb::list_devices().wait() {
+    match crate::probe::usb_util::list_usb_devices() {
         Ok(devices) => devices
             .filter_map(|device| get_device_info(&device))
             .collect(),
@@ -883,6 +887,37 @@ fn list_ftdi_devices() -> Vec<ProbeListItem> {
             tracing::warn!("error listing FTDI devices: {e}");
             vec![]
         }
+    }
+}
+
+#[cfg(test)]
+mod select_channel_tests {
+    use super::{FtdiProbeFactory, select_channel};
+    use crate::probe::{DebugProbeInfo, list::ProbeListItem};
+
+    #[test]
+    fn listed_probe_has_the_interface_of_the_selector() {
+        let select = |selector: &str| -> Vec<String> {
+            let probe = |serial_number: &str| {
+                ProbeListItem::accessible(DebugProbeInfo::new(
+                    "FT2232H",
+                    0x0403,
+                    0x6010,
+                    Some(serial_number.to_string()),
+                    &FtdiProbeFactory,
+                    None,
+                    false,
+                ))
+            };
+            select_channel(vec![probe("A"), probe("B")], &selector.parse().unwrap())
+                .iter()
+                .map(|item| item.info.transport.to_string())
+                .collect()
+        };
+
+        assert_eq!(select("0403:6010"), ["0403:6010:A", "0403:6010:B"]);
+        assert_eq!(select("0403:6010-1:B"), ["0403:6010-1:B"]);
+        assert!(select("0403:6014-1").is_empty());
     }
 }
 

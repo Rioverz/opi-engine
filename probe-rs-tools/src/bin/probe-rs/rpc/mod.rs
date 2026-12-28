@@ -1,16 +1,24 @@
 use std::{
     any::Any,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     marker::PhantomData,
     ops::{Deref, DerefMut},
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
 };
 
 use probe_rs::config::Registry;
-use tokio::sync::Mutex;
+use probe_rs_rpc::host_calls::HostReply;
+use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
-pub use probe_rs_rpc::{FlashLoader, Key, RttClient, Session, TempFileHandle};
+use crate::rpc::functions::{rtt_client::RttDownStream, write_queue::Streams};
+use crate::rpc::uploads::Uploads;
+
+pub use probe_rs_rpc::{FlashLoader, Key, RttClient, Session};
 
 pub trait ObjectMarker: 'static {
     type Object: Any + Send;
@@ -54,14 +62,12 @@ impl ObjectMarker for RttClient {
     type Object = crate::util::rtt::client::RttClient;
 }
 
-impl ObjectMarker for TempFileHandle {
-    type Object = tempfile::NamedTempFile;
-}
-
 pub mod debug_state;
 pub mod functions;
 pub mod probe_broker;
 pub mod svd;
+#[cfg_attr(not(feature = "remote"), path = "no_uploads.rs")]
+mod uploads;
 pub mod utils;
 
 #[cfg(test)]
@@ -116,6 +122,33 @@ impl ObjectStorage {
     }
 }
 
+/// Where a reply to a host call goes. `None` while no call accepts replies.
+type HostReplySlot = Arc<parking_lot::Mutex<Option<SyncSender<HostReply>>>>;
+
+/// Receives the replies to host calls. Dropping it stops the delivery.
+pub struct HostReplies {
+    slot: HostReplySlot,
+    next_id: Arc<AtomicU64>,
+    receiver: Receiver<HostReply>,
+}
+
+impl HostReplies {
+    pub fn receiver(&self) -> &Receiver<HostReply> {
+        &self.receiver
+    }
+
+    /// Returns the id for the next call. It is unique on the connection.
+    pub fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+impl Drop for HostReplies {
+    fn drop(&mut self) {
+        *self.slot.lock() = None;
+    }
+}
+
 /// State associated with a single connection.
 #[derive(Clone)]
 pub struct ConnectionState {
@@ -129,8 +162,13 @@ pub struct ConnectionState {
     /// The serial ports to the target, keyed by session. They are here as well as in the
     /// session, so that their users do not wait for the session lock. The session owns them.
     target_serials: Arc<parking_lot::Mutex<HashMap<Key<Session>, WeakTargetSerial>>>,
-    /// The paths of the temporary files that this connection created.
-    uploads: Arc<parking_lot::Mutex<HashSet<String>>>,
+    host_replies: HostReplySlot,
+    next_host_call_id: Arc<AtomicU64>,
+    uploads: Uploads,
+    /// The RTT down channels that run loops write, keyed by RTT client.
+    rtt_down: Streams<Key<RttClient>, RttDownStream>,
+    /// The write queues of the serial ports that run loops write, keyed by session.
+    serial_writes: Streams<Key<Session>, mpsc::Sender<Vec<u8>>>,
     token: CancellationToken,
 }
 
@@ -141,13 +179,29 @@ impl ConnectionState {
             registry: Arc::new(Mutex::new(Registry::from_builtin_families())),
             debug_states: Arc::new(Mutex::new(HashMap::new())),
             target_serials: Arc::new(parking_lot::Mutex::new(HashMap::new())),
-            uploads: Arc::new(parking_lot::Mutex::new(HashSet::new())),
+            host_replies: Arc::new(parking_lot::Mutex::new(None)),
+            next_host_call_id: Arc::new(AtomicU64::new(0)),
+            uploads: Uploads::new(),
+            rtt_down: Streams::new(),
+            serial_writes: Streams::new(),
             token: CancellationToken::new(),
         }
     }
 
     pub async fn store_object<M: ObjectMarker>(&mut self, obj: M::Object) -> Key<M> {
         self.object_storage.lock().await.store_object(obj)
+    }
+
+    pub async fn session(
+        &self,
+        sid: Key<Session>,
+    ) -> impl DerefMut<Target = probe_rs::Session> + Send + use<> {
+        // MUST be two separate statements so that the lock is released.
+        let locked_cell = self.object_storage.lock().await.cell(sid);
+        let guard = locked_cell.obj.clone().lock_owned().await;
+        tokio::sync::OwnedMutexGuard::map(guard, |e: &mut (dyn Any + Send)| {
+            &mut e.downcast_mut::<SessionEntry>().unwrap().session
+        })
     }
 
     pub async fn object_mut<M: ObjectMarker>(
@@ -191,20 +245,35 @@ impl ConnectionState {
         self.target_serials.lock().get(&sid)?.upgrade()
     }
 
-    /// Records the path of a temporary file that this connection created.
-    pub fn add_upload(&self, path: String) {
-        self.uploads.lock().insert(path);
+    /// Starts to accept replies to host calls, for the duration of a monitor or test call.
+    ///
+    /// A connection has one client that answers host calls, so only one call at a time can use
+    /// them.
+    pub fn host_replies(&self) -> anyhow::Result<HostReplies> {
+        let mut slot = self.host_replies.lock();
+        if slot.is_some() {
+            anyhow::bail!("Another monitor or test call of this connection uses semihosting files");
+        }
+        // Each core has at most one call. Room for more stops a stale reply from taking its place.
+        let (sender, receiver) = sync_channel(64);
+        *slot = Some(sender);
+        Ok(HostReplies {
+            slot: self.host_replies.clone(),
+            next_id: self.next_host_call_id.clone(),
+            receiver,
+        })
     }
 
-    /// Returns `true` if this connection created the temporary file at `path`.
-    pub fn is_upload(&self, path: &str) -> bool {
-        self.uploads.lock().contains(path)
+    /// Passes a reply to the running monitor or test call. This never blocks.
+    pub fn deliver_host_reply(&self, reply: HostReply) {
+        if let Some(sender) = &*self.host_replies.lock() {
+            _ = sender.try_send(reply);
+        }
     }
 
     pub fn shared_session(&self, sid: Key<Session>) -> SessionState<'_> {
         SessionState {
             object_storage: self.object_storage.as_ref(),
-            target_serials: self.target_serials.as_ref(),
             session: sid,
         }
     }
@@ -214,7 +283,6 @@ impl ConnectionState {
 #[derive(Clone)]
 pub struct SessionState<'a> {
     object_storage: &'a Mutex<ObjectStorage>,
-    target_serials: &'a parking_lot::Mutex<HashMap<Key<Session>, WeakTargetSerial>>,
     session: Key<Session>,
 }
 
@@ -231,10 +299,5 @@ impl SessionState<'_> {
         tokio::sync::OwnedMutexGuard::map(guard, |e: &mut (dyn Any + Send)| {
             &mut e.downcast_mut::<SessionEntry>().unwrap().session
         })
-    }
-
-    /// Returns the serial port to the target.
-    pub fn target_serial(&self) -> Option<SharedTargetSerial> {
-        self.target_serials.lock().get(&self.session)?.upgrade()
     }
 }

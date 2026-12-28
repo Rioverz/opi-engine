@@ -10,8 +10,6 @@ mod utils;
 
 use crate::cmd::gdb_server::arch::RuntimeArch;
 use crate::cmd::gdb_server::target::desc::TargetDescription;
-use probe_rs::CoreRegisters;
-use probe_rs::InstructionSet;
 use probe_rs_rpc::chip::MemoryRegion;
 use probe_rs_rpc::core_ops::WireBreakpointCause;
 use probe_rs_rpc::core_ops::WireCoreStatus;
@@ -21,6 +19,7 @@ use probe_rs_rpc::{FlashLoader, Key};
 use probe_rs_rpc_client::{ClientError, CoreInterface, SessionInterface};
 use tokio::runtime::Handle;
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroUsize;
@@ -40,12 +39,11 @@ use gdbstub::target::ext::target_description_xml_override::TargetDescriptionXmlO
 
 pub(crate) use traits::GdbErrorExt;
 
-use super::GdbSessionContext;
+use super::{CoreMetadata, GdbSessionContext};
 
 /// Actions for resuming a core
 #[derive(Debug, Copy, Clone)]
 pub(crate) enum ResumeAction {
-    Unchanged,
     Resume,
     Step,
 }
@@ -56,8 +54,8 @@ pub(crate) struct CoreCache {
     pub index: usize,
     pub name: String,
     pub core_type: probe_rs::CoreType,
-    pub registers: &'static CoreRegisters,
-    pub instruction_set: InstructionSet,
+    /// `None` until the core has been seen enabled.
+    pub metadata: Option<CoreMetadata>,
 }
 
 /// The top level gdbstub target for a probe-rs RPC debug session
@@ -71,7 +69,13 @@ pub(crate) struct RuntimeTarget {
 
     listener: TcpListener,
     gdb: Option<GdbStubStateMachine<'static, RuntimeTarget, TcpStream>>,
-    resume_action: (usize, ResumeAction),
+    /// Actions GDB requested per core for the next resume.
+    resume_actions: HashMap<usize, ResumeAction>,
+    /// Only cores in `resume_actions` may run (`set scheduler-locking on`).
+    scheduler_locked: bool,
+    /// Cores the last resume or step started
+    /// In all-stop left the other cores halted from the last stop.
+    running_cores: Vec<usize>,
 
     target_desc: TargetDescription,
     /// Server-side flash loader created for an in-progress GDB `load`.
@@ -104,8 +108,7 @@ impl RuntimeTarget {
                         index: c.index,
                         name: c.name,
                         core_type: c.core_type,
-                        registers: c.registers,
-                        instruction_set: c.instruction_set,
+                        metadata: c.metadata,
                     })
                     .ok_or_else(|| anyhow::anyhow!("Missing core metadata for core {index}"))
             })
@@ -120,7 +123,9 @@ impl RuntimeTarget {
             flash_sectors: context.flash_sectors.clone(),
             listener,
             gdb: None,
-            resume_action: (0, ResumeAction::Unchanged),
+            resume_actions: HashMap::new(),
+            scheduler_locked: false,
+            running_cores: Vec::new(),
             target_desc: TargetDescription::default(),
             flash_loader: None,
             flash_erased: false,
@@ -134,6 +139,20 @@ impl RuntimeTarget {
 
     pub(crate) fn core(&self, index: usize) -> CoreInterface {
         self.session.core(index)
+    }
+
+    /// Returns the metadata of the core at `position` in `self.cores`, fetching it if the core
+    /// was disabled when the stub started. Fails if the core is still disabled.
+    pub(crate) fn core_metadata(&mut self, position: usize) -> Result<CoreMetadata, ClientError> {
+        let cache = &self.cores[position];
+        if let Some(metadata) = cache.metadata {
+            return Ok(metadata);
+        }
+
+        let (index, core_type) = (cache.index, cache.core_type);
+        let metadata = self.block_on(CoreMetadata::fetch(&self.core(index), core_type))?;
+        self.cores[position].metadata = Some(metadata);
+        Ok(metadata)
     }
 
     pub fn process(&mut self) -> Result<Duration, anyhow::Error> {
@@ -150,8 +169,8 @@ impl RuntimeTarget {
             };
 
             self.halt_all_cores()?;
-            self.load_target_desc()?;
-            self.memory_map_xml = Some(self.build_memory_map_xml()?);
+            let primary = self.load_target_desc()?;
+            self.memory_map_xml = Some(self.build_memory_map_xml(primary)?);
 
             let state_machine = GdbStub::new(stream)
                 .run_state_machine(self)
@@ -255,13 +274,22 @@ impl RuntimeTarget {
             let WireCoreStatus::Halted(reason) = status else {
                 continue;
             };
+            let index = index as usize;
+            // Its halt reason is from the previous stop, which gdb has already seen.
+            if !self.running_cores.contains(&index) {
+                continue;
+            }
 
-            let tid = NonZeroUsize::new(index as usize + 1).unwrap();
+            let tid = NonZeroUsize::new(index + 1).unwrap();
             stop_reason = Some(match reason {
                 WireHaltReason::Breakpoint(
                     WireBreakpointCause::Hardware | WireBreakpointCause::Unknown,
                 ) => MultiThreadStopReason::HwBreak(tid),
-                WireHaltReason::Step => MultiThreadStopReason::DoneStep,
+                // `DoneStep` carries no thread id, so GDB would switch to the first thread.
+                WireHaltReason::Step => MultiThreadStopReason::SignalWithThread {
+                    tid,
+                    signal: Signal::SIGTRAP,
+                },
                 _ => MultiThreadStopReason::SignalWithThread {
                     tid,
                     signal: Signal::SIGINT,

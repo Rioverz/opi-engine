@@ -6,8 +6,8 @@ use crate::breakpoints::{
 };
 use crate::chip::{ChipInfoRequest, ChipInfoResponse, ListFamiliesResponse, LoadChipFamilyRequest};
 use crate::core_ops::{
-    CoreAccessRequest, CoreBreakpointsRequest, CoreDumpRequest, CoreHaltRequest,
-    CoreReadRegistersRequest, CoreVectorCatchRequest, CoreWriteRegRequest,
+    CoreAccessRequest, CoreBreakpointsRequest, CoreDumpDefaultResponse, CoreDumpRequest,
+    CoreHaltRequest, CoreReadRegistersRequest, CoreVectorCatchRequest, CoreWriteRegRequest,
     HandleSemihostingRequest, HandleSemihostingResponse, StepRequest, StepResult, WireCoreDump,
     WireCoreInformation, WireCoreMetadata, WireCoreStatus, WireRegisterReadResult,
 };
@@ -18,12 +18,13 @@ use crate::debug_vars::{
     VariablesResponse,
 };
 use crate::disassemble::{DisassembleRequest, DisassembleResponse};
-use crate::file::{AppendFileRequest, CreateFileResponse};
+use crate::file::{AppendFileRequest, CreateFileResponse, RemoveFileRequest};
 use crate::flash::{
     BootRequest, BuildRequest, BuildResponse, EraseAllRequest, EraseRangeRequest, FlashRequest,
     LoadRegionRequest, NewFlashLoaderRequest, NewFlashLoaderResponse, ProgressEvent, VerifyRequest,
     VerifyResponse,
 };
+use crate::host_calls::{HostCall, HostReply};
 use crate::info::{InfoEvent, TargetInfoRequest, TargetMetadataRequest, TargetMetadataResponse};
 use crate::memory::{ReadBytesRequest, ReadMemoryRequest, WriteMemoryRequest};
 use crate::monitor::{
@@ -121,6 +122,7 @@ endpoints! {
 
     | CreateTempFileEndpoint    | ()                      | CreateFileResponse      | "temp_file/new"    |
     | TempFileDataEndpoint      | AppendFileRequest       | NoResponse              | "temp_file/append" |
+    | RemoveTempFileEndpoint    | RemoveFileRequest       | NoResponse              | "temp_file/remove" |
 
     | ListChipFamiliesEndpoint  | ()                      | ListFamiliesResponse    | "chips/list"       |
     | ChipInfoEndpoint          | ChipInfoRequest         | ChipInfoResponse        | "chips/info"       |
@@ -143,6 +145,7 @@ endpoints! {
     | CoreMetadataEndpoint         | CoreAccessRequest        | CoreMetadataResponse       | "core/metadata"           |
     | CoreReadRegistersEndpoint    | CoreReadRegistersRequest | CoreReadRegistersResponse  | "core/read_registers"     |
     | CoreDumpEndpoint             | CoreDumpRequest          | CoreDumpResponse           | "core/dump"               |
+    | CoreDumpDefaultEndpoint      | CoreAccessRequest        | CoreDumpDefaultResponse    | "core/dump_default"       |
     | HandleSemihostingEndpoint    | HandleSemihostingRequest | HandleSemihostingResponse  | "core/handle_semihosting" |
     | DisassembleEndpoint          | DisassembleRequest       | DisassembleResponse        | "core/disassemble"        |
 
@@ -164,7 +167,8 @@ topics! {
     direction = TopicDirection::ToServer;
     | TopicTy     | MessageTy     | Path     |
     | -------     | ---------     | ----     |
-    | CancelTopic | ()            | "cancel" |
+    | CancelTopic    | ()        | "cancel"     |
+    | HostReplyTopic | HostReply | "host_reply" |
 }
 
 topics! {
@@ -177,4 +181,5 @@ topics! {
     | RttTopic            | RttEvent         | "rtt"            |     |
     | SemihostingTopic    | SemihostingEvent | "semihosting"    |     |
     | SerialTopic         | SerialEvent      | "serial"         |     |
+    | HostCallTopic       | HostCall         | "host_call"      |     |
 }

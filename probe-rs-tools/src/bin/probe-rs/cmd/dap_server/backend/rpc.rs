@@ -6,7 +6,7 @@
 //! runtime, so async round trips can be `.await`ed directly — no
 //! `block_on`/`block_in_place` bridge is required.
 
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{collections::HashMap, ops::Range, path::PathBuf, time::Duration};
 
 use super::{SemihostingHandleResult, SemihostingUiEvent};
 use crate::cmd::dap_server::DebuggerError;
@@ -14,6 +14,7 @@ use crate::cmd::dap_server::debug_adapter::dap::dap_types::{
     DisassembledInstruction, EvaluateArguments, EvaluateResponseBody, Scope, Source, Variable,
 };
 use crate::cmd::dap_server::server::configuration::FlashingConfig;
+use crate::rpc::utils::run_loop::VectorCatchConfig;
 use crate::rpc::{
     Key, RttClient, Session,
     functions::{
@@ -37,15 +38,19 @@ use probe_rs_rpc::RpcError;
 use probe_rs_rpc::breakpoints::{
     SourceBreakpointLocation, WireSourceLocation as WireBreakpointSourceLocation,
 };
-use probe_rs_rpc::core_ops::{WireCoreMetadata, WireCoreStatus, WireRegisterId, WireSteppingMode};
+use probe_rs_rpc::core_ops::{
+    WireCoreDump, WireCoreMetadata, WireCoreStatus, WireRegisterId, WireSteppingMode,
+};
 use probe_rs_rpc::disassemble::{WireDisassembledInstruction, WireSource};
 use probe_rs_rpc::flash::{
-    DownloadOptions as WireDownloadOptions, ProgressEvent as WireProgressEvent,
+    BootInfo, DownloadOptions as WireDownloadOptions, ProgressEvent as WireProgressEvent,
 };
 use probe_rs_rpc::info::WireSessionTargetMetadata;
+use probe_rs_rpc::monitor::MonitorOptions;
 use probe_rs_rpc::stack_trace::{
     RichStackTraces, SourceLocation as WireSourceLocation, WireDebugRegister,
 };
+use probe_rs_rpc::test::Test;
 use probe_rs_rpc_client::{
     CoreInterface as RpcCoreClient, ResolvedUpload, RpcClient, SessionInterface,
 };
@@ -272,10 +277,35 @@ impl RpcBackend {
             .map_err(rpc_err)
     }
 
-    pub(crate) async fn kickoff_test(&self, core_index: usize, address: u64) -> Result<(), Error> {
+    pub(crate) async fn kickoff_test(&self, core_index: usize, test: Test) -> Result<(), Error> {
         self.core(core_index)
-            .kickoff_test(address)
+            .kickoff_test(test)
             .await
+            .map_err(rpc_err)
+    }
+
+    /// Resets the target and runs it until an embedded-test binary reports its tests. The vector
+    /// catches that are `true` in `vector_catch` are enabled and the others disabled, during the
+    /// listing and after it. When all are `false`, the catches stay as they are.
+    pub(crate) async fn list_tests(
+        &self,
+        vector_catch: VectorCatchConfig,
+    ) -> Result<Vec<Test>, Error> {
+        self.session_interface()
+            .list_tests(
+                BootInfo::Other,
+                MonitorOptions {
+                    catch_reset: vector_catch.catch_reset,
+                    catch_hardfault: vector_catch.catch_hardfault,
+                    catch_svc: vector_catch.catch_svc,
+                    catch_hlt: vector_catch.catch_hlt,
+                    rtt_client: None,
+                },
+                None,
+                async |_| {},
+            )
+            .await
+            .map(|tests| tests.tests)
             .map_err(rpc_err)
     }
 
@@ -421,7 +451,7 @@ impl RpcBackend {
         memory_reference: u64,
         byte_offset: i64,
         instruction_offset: i64,
-        instruction_count: i64,
+        instruction_count: usize,
     ) -> Result<
         Vec<crate::cmd::dap_server::debug_adapter::dap::dap_types::DisassembledInstruction>,
         Error,
@@ -490,19 +520,27 @@ impl RpcBackend {
     ) -> Result<probe_rs::CoreDump, Error> {
         let client = self.core(core_index);
         let wire = client.dump_core(ranges).await.map_err(rpc_err)?;
-        Ok(probe_rs::CoreDump {
-            registers: wire
-                .registers
-                .into_iter()
-                .map(|(id, v)| (from_wire_register_id(id), from_wire_register_value(v)))
-                .collect(),
-            data: wire.data,
-            instruction_set: from_wire_instruction_set(wire.instruction_set),
-            supports_native_64bit_access: wire.supports_native_64bit_access,
-            core_type: from_wire_core_type(wire.core_type),
-            fpu_support: wire.fpu_support,
-            floating_point_register_count: wire.floating_point_register_count.map(|c| c as usize),
-        })
+        Ok(from_wire_core_dump(wire))
+    }
+
+    /// Dumps the halted core with the default memory ranges, and returns the ranges that the dump
+    /// left out, with the reason. The RPC server picks the ranges: all RAM, the System Control
+    /// Space on Cortex-M, and the memory that variables point at.
+    pub(crate) async fn dump_core_default(
+        &mut self,
+        core_index: usize,
+    ) -> Result<(probe_rs::CoreDump, Vec<(Range<u64>, String)>), Error> {
+        let wire = self
+            .core(core_index)
+            .dump_core_default()
+            .await
+            .map_err(rpc_err)?;
+        let skipped = wire
+            .skipped
+            .into_iter()
+            .map(|skipped| (skipped.range, skipped.reason))
+            .collect();
+        Ok((from_wire_core_dump(wire.dump), skipped))
     }
 
     pub(crate) async fn handle_semihosting(
@@ -867,6 +905,23 @@ impl RpcBackend {
             .map_err(|e| DebuggerError::Other(anyhow::anyhow!(e)))?;
 
         Ok(())
+    }
+}
+
+/// Rebuilds a [`probe_rs::CoreDump`] from its wire form.
+fn from_wire_core_dump(wire: WireCoreDump) -> probe_rs::CoreDump {
+    probe_rs::CoreDump {
+        registers: wire
+            .registers
+            .into_iter()
+            .map(|(id, v)| (from_wire_register_id(id), from_wire_register_value(v)))
+            .collect(),
+        data: wire.data,
+        instruction_set: from_wire_instruction_set(wire.instruction_set),
+        supports_native_64bit_access: wire.supports_native_64bit_access,
+        core_type: from_wire_core_type(wire.core_type),
+        fpu_support: wire.fpu_support,
+        floating_point_register_count: wire.floating_point_register_count.map(|c| c as usize),
     }
 }
 

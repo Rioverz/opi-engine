@@ -159,21 +159,23 @@ pub struct Registry {
     families: Vec<ChipFamily>,
 }
 
-/// A list of all targets
-static BUILTIN_TARGETS: LazyLock<RwLock<Vec<ChipFamily>>> =
-    LazyLock::new(|| RwLock::new(builtin_targets()));
+/// The targets built into probe-rs. They are decoded on first use.
+static BUILTIN_TARGETS: LazyLock<Vec<ChipFamily>> = LazyLock::new(builtin_targets);
+
+/// The targets added by plugins. They are stored separately so that adding a target does not
+/// decode [`BUILTIN_TARGETS`].
+static PLUGIN_TARGETS: RwLock<Vec<ChipFamily>> = RwLock::new(Vec::new());
 
 pub fn add_builtin_target(family: ChipFamily) {
-    BUILTIN_TARGETS.write().push(family);
+    PLUGIN_TARGETS.write().push(family);
 }
 
 #[cfg(feature = "builtin-targets")]
 fn builtin_targets() -> Vec<ChipFamily> {
-    const BUILTIN_TARGETS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/targets.bincode"));
+    const BUILTIN_TARGETS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/targets.postcard"));
 
-    bincode::serde::decode_from_slice(BUILTIN_TARGETS, bincode::config::standard())
+    postcard::from_bytes(BUILTIN_TARGETS)
         .expect("Failed to deserialize builtin targets. This is a bug")
-        .0
 }
 
 #[cfg(not(feature = "builtin-targets"))]
@@ -192,7 +194,8 @@ impl Registry {
         // TODO: we could handle the registry as an overlay on top of the builtin targets, which would
         // avoid cloning the data while keeping it extendable. Basically, at each access, look through
         // the overlay, then look through the builtin targets.
-        let mut families = BUILTIN_TARGETS.read().to_vec();
+        let mut families = BUILTIN_TARGETS.to_vec();
+        families.extend(PLUGIN_TARGETS.read().iter().cloned());
 
         add_generic_targets(&mut families);
 
@@ -210,14 +213,26 @@ impl Registry {
 
     /// Returns a particular target by its name.
     pub fn get_target_by_name(&self, name: impl AsRef<str>) -> Result<Target, RegistryError> {
-        let (target, _) = self.get_target_and_family_by_name(name.as_ref())?;
+        let (family, chip, package) = self.find_chip(name.as_ref())?;
+
+        let mut target = self.get_target(family, chip);
+        target.name = package.to_string();
         Ok(target)
     }
 
-    fn get_target_and_family_by_name(
+    /// Returns the chip variant that `name` selects, and its family. `name` can be the name of
+    /// the variant or of one of its packages, and selects the same chip as in
+    /// [`Registry::get_target_by_name`].
+    pub fn get_family_and_chip_by_name(
         &self,
         name: &str,
-    ) -> Result<(Target, ChipFamily), RegistryError> {
+    ) -> Result<(&ChipFamily, &Chip), RegistryError> {
+        let (family, chip, _) = self.find_chip(name)?;
+        Ok((family, chip))
+    }
+
+    /// Finds the chip variant that `name` selects, its family, and the package name that matched.
+    fn find_chip(&self, name: &str) -> Result<(&ChipFamily, &Chip, &str), RegistryError> {
         tracing::debug!("Searching registry for chip with name {name}");
 
         // Try get the corresponding chip.
@@ -301,9 +316,7 @@ impl Registry {
             );
         }
 
-        let mut targ = self.get_target(family, chip);
-        targ.name = package.to_string();
-        Ok((targ, family.clone()))
+        Ok((family, chip, package))
     }
 
     /// Get all target names in a given family.
@@ -510,6 +523,19 @@ mod tests {
         // ok: unique exact match
         let target = registry.get_target_by_name("nrf51822_Xxaa").unwrap();
         assert_eq!(target.name, "nRF51822_xxAA");
+    }
+
+    #[cfg(feature = "builtin-targets")]
+    #[test]
+    fn package_name_selects_its_variant() {
+        let registry = Registry::from_builtin_families();
+
+        let (family, chip) = registry
+            .get_family_and_chip_by_name("STM32G030C6Tx")
+            .unwrap();
+
+        assert_eq!(family.name, "STM32G0 Series");
+        assert_eq!(chip.name, "STM32G030C6");
     }
 
     #[test]

@@ -118,11 +118,26 @@ impl<'a> FunctionDie<'a> {
             );
             Some((abstract_unit, abstract_die))
         } else {
-            specification_die = debug_info.resolve_die_reference_with_unit_info(
-                gimli::DW_AT_specification,
+            // The out-of-line copy of a function that is also inlined elsewhere names its abstract
+            // instance with `DW_AT_abstract_origin`, and the specification hangs off that instead.
+            specification_die = match debug_info.resolve_die_reference_with_unit_info(
+                gimli::DW_AT_abstract_origin,
                 &function_die,
                 unit_info,
-            );
+            ) {
+                Some((origin_unit, origin_die)) => debug_info
+                    .resolve_die_reference_with_unit_info(
+                        gimli::DW_AT_specification,
+                        &origin_die,
+                        origin_unit,
+                    )
+                    .or(Some((origin_unit, origin_die))),
+                None => debug_info.resolve_die_reference_with_unit_info(
+                    gimli::DW_AT_specification,
+                    &function_die,
+                    unit_info,
+                ),
+            };
             None
         };
 
@@ -135,23 +150,11 @@ impl<'a> FunctionDie<'a> {
         }))
     }
 
-    /// Test whether the given address is contained in the address ranges of this function.
-    /// Use this, instead of checking for values between `low_pc()` and `high_pc()`, because
-    /// the address ranges can be disjointed.
-    pub(crate) fn range_contains(&self, address: u64) -> bool {
-        self.ranges.iter().any(|range| range.contains(&address))
-    }
-
     /// Returns the lowest valid address for which this function DIE is valid.
-    /// Please use `range_contains()` to check whether an address is contained in the range.
+    /// The address ranges can be disjoint, so check `ranges` to test whether an address is in
+    /// the function.
     pub(crate) fn low_pc(&self) -> Option<u64> {
         self.ranges.first().map(|range| range.start)
-    }
-
-    /// Returns the highest valid address for which this function DIE is valid.
-    /// Please use `range_contains()` to check whether an address is contained in the range.
-    pub(crate) fn high_pc(&self) -> Option<u64> {
-        self.ranges.last().map(|range| range.end)
     }
 
     /// Returns whether this is an inlined function DIE reference.

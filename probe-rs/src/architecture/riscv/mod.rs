@@ -1,5 +1,6 @@
 //! All the interface bits for RISC-V.
 
+use crate::core::{CommonCoreState, CoreDriver};
 use crate::{
     CoreInterface, CoreRegister, CoreStatus, CoreType, Error, HaltReason, InstructionSet,
     MemoryInterface, MemoryMappedRegister, Xlen,
@@ -275,6 +276,8 @@ impl XlenMode for Xlen64 {
 pub struct RiscvCore<'state, X: XlenMode> {
     interface: RiscvCommunicationInterface<'state>,
     state: &'state mut RiscvCoreState,
+    /// The state of the core that is the same for every architecture.
+    common: &'state mut CommonCoreState,
     sequence: Arc<dyn RiscvDebugSequence>,
     _xlen: PhantomData<X>,
 }
@@ -288,23 +291,25 @@ pub type Riscv64<'state> = RiscvCore<'state, Xlen64>;
 
 impl<'state> RiscvCore<'state, Xlen32> {
     /// Create a new RV32 RISC-V interface for a particular hart.
-    pub fn new(
+    pub(crate) fn new(
         interface: RiscvCommunicationInterface<'state>,
         state: &'state mut RiscvCoreState,
+        common: &'state mut CommonCoreState,
         sequence: Arc<dyn RiscvDebugSequence>,
     ) -> Result<Self, RiscvError> {
-        Self::new_inner(interface, state, sequence)
+        Self::new_inner(interface, state, common, sequence)
     }
 }
 
 impl<'state> RiscvCore<'state, Xlen64> {
     /// Create a new RV64 RISC-V interface for a particular hart.
-    pub fn new(
+    pub(crate) fn new(
         interface: RiscvCommunicationInterface<'state>,
         state: &'state mut RiscvCoreState,
+        common: &'state mut CommonCoreState,
         sequence: Arc<dyn RiscvDebugSequence>,
     ) -> Result<Self, RiscvError> {
-        Self::new_inner(interface, state, sequence)
+        Self::new_inner(interface, state, common, sequence)
     }
 }
 
@@ -312,6 +317,7 @@ impl<'state, X: XlenMode> RiscvCore<'state, X> {
     fn new_inner(
         mut interface: RiscvCommunicationInterface<'state>,
         state: &'state mut RiscvCoreState,
+        common: &'state mut CommonCoreState,
         sequence: Arc<dyn RiscvDebugSequence>,
     ) -> Result<Self, RiscvError> {
         X::configure_interface(&mut interface);
@@ -327,6 +333,7 @@ impl<'state, X: XlenMode> RiscvCore<'state, X> {
         Ok(Self {
             interface,
             state,
+            common,
             sequence,
             _xlen: PhantomData,
         })
@@ -334,10 +341,65 @@ impl<'state, X: XlenMode> RiscvCore<'state, X> {
 
     // ── Private helpers ───────────────────────────────────────────────────────
 
+    /// Reads the status of the core from the debug module.
+    fn read_status(&mut self) -> Result<CoreStatus, Error> {
+        // TODO: We should use hartsum to determine if any hart is halted
+        //       quickly
+        let status: Dmstatus = self.interface.read_dm_register()?;
+
+        if !status.allhalted() {
+            // The hart can leave the call without the debugger, for example through a reset.
+            self.state.semihosting_command = None;
+        }
+
+        if status.allhalted() {
+            // determine reason for halt
+            let dcsr = Dcsr(self.interface.read_csr(0x7b0)? as u32);
+
+            let reason = match dcsr.cause() {
+                // An ebreak instruction was hit
+                1 => {
+                    if let Some(cmd) = self.check_for_semihosting()? {
+                        HaltReason::Breakpoint(BreakpointCause::Semihosting(cmd))
+                    } else {
+                        HaltReason::Breakpoint(BreakpointCause::Software)
+                    }
+                    // TODO: Add testcase to probe-rs-debugger-test to validate
+                    //       semihosting exit/abort work and unknown semihosting
+                    //       operations are skipped
+                }
+                // Trigger module caused halt
+                2 => HaltReason::Breakpoint(BreakpointCause::Hardware),
+                // Debugger requested a halt
+                3 => HaltReason::Request,
+                // Core halted after single step
+                4 => HaltReason::Step,
+                // Core halted directly after reset
+                5 => HaltReason::Exception,
+                // Reserved for future use in specification
+                _ => HaltReason::Unknown,
+            };
+
+            Ok(CoreStatus::Halted(reason))
+        } else if status.allrunning() {
+            Ok(CoreStatus::Running)
+        } else if status.allunavail() {
+            // A hart can be temporarily unavailable while its clock or reset
+            // state changes. Report an unknown state and let the caller poll
+            // again instead of treating this as a mixed running/halted state.
+            Ok(CoreStatus::Unknown)
+        } else {
+            Err(Error::Other(
+                "Some cores are running while some are halted, this should not happen.".to_string(),
+            ))
+        }
+    }
+
     fn resume_core(&mut self) -> Result<(), Error> {
         self.state.semihosting_command = None;
         self.interface.resume_core()?;
-        // A resume ends the halt the PC write was for.
+        self.common.status = CoreStatus::Running;
+        // Resume ends this halt, so `pc_written` no longer applies.
         self.state.pc_written = false;
         Ok(())
     }
@@ -368,9 +430,14 @@ impl<'state, X: XlenMode> RiscvCore<'state, X> {
         let command = if pc < 4 {
             None
         } else {
-            // Read the actual instructions, starting at the instruction before the ebreak (PC-4)
-            let mut actual_instructions = [0u32; 3];
-            self.read_32(pc - 4, &mut actual_instructions)?;
+            // Read the actual instructions, starting at the instruction before the ebreak (PC-4).
+            // The spec does not require the sequence to be word-aligned, and with compressed
+            // instructions it can start at any halfword.
+            let mut bytes = [0u8; 12];
+            self.read(pc - 4, &mut bytes)?;
+            let actual_instructions: [u32; 3] = std::array::from_fn(|i| {
+                u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+            });
 
             tracing::debug!(
                 "Semihosting check pc={pc:#x} instructions={0:#08x} {1:#08x} {2:#08x}",
@@ -453,6 +520,31 @@ impl<'state, X: XlenMode> RiscvCore<'state, X> {
         Ok(tselect_index as u32)
     }
 
+    /// Returns whether a breakpoint stops the core on its current instruction when it runs.
+    fn breakpoint_at_pc(&mut self) -> Result<bool, Error> {
+        let status = self.status()?;
+        let on_ebreak = matches!(
+            status,
+            CoreStatus::Halted(HaltReason::Breakpoint(
+                BreakpointCause::Software | BreakpointCause::Semihosting(_)
+            ))
+        );
+        Ok(on_ebreak || self.trigger_at_pc(status)?)
+    }
+
+    /// Returns whether a hardware breakpoint is set on the current instruction of the core, which
+    /// has `status`.
+    fn trigger_at_pc(&mut self, status: CoreStatus) -> Result<bool, Error> {
+        match status {
+            CoreStatus::Halted(HaltReason::Breakpoint(BreakpointCause::Hardware)) => Ok(true),
+            CoreStatus::Halted(_) => {
+                let pc = self.interface.read_csr(X::program_counter().id.0)?;
+                Ok(self.hw_breakpoints()?.contains(&Some(pc)))
+            }
+            _ => Ok(false),
+        }
+    }
+
     fn on_halted(&mut self) -> Result<(), Error> {
         let status = self.status()?;
         tracing::debug!("Core halted: {:#?}", status);
@@ -497,13 +589,160 @@ impl<'state, X: XlenMode> RiscvCore<'state, X> {
             Ok(value)
         })
     }
+
+    /// Sets trigger `bp_unit_index` to halt the core when it executes the instruction at `addr`.
+    pub fn set_hw_breakpoint(&mut self, bp_unit_index: usize, addr: u64) -> Result<(), Error> {
+        let addr = X::validate_bp_address(addr)?;
+
+        const TSELECT: u16 = 0x7a0;
+        const TDATA1: u16 = 0x7a1;
+        const TDATA2: u16 = 0x7a2;
+
+        tracing::info!("Setting breakpoint {} at {:#x}", bp_unit_index, addr);
+
+        // select requested trigger
+        self.interface.write_csr(TSELECT, bp_unit_index as u64)?;
+
+        // Verify the trigger is a supported type for execution breakpoints:
+        // type 2 = mcontrol (spec 0.13), type 6 = mcontrol6 (spec 1.0).
+        let (trigger_type, _) = X::unpack_tdata1(self.interface.read_csr(TDATA1)?);
+        if trigger_type != 2 && trigger_type != 6 {
+            return Err(RiscvError::UnexpectedTriggerType(trigger_type).into());
+        }
+
+        // Build the control word. Bits 0–15 are position-compatible between
+        // mcontrol and mcontrol6, so a single Mcontrol value covers both.
+        let mut instruction_breakpoint = Mcontrol(0);
+        // Enter debug mode on trigger fire
+        instruction_breakpoint.set_action(1);
+        // Exact address match
+        instruction_breakpoint.set_match(0);
+        instruction_breakpoint.set_m(true);
+        instruction_breakpoint.set_u(true);
+        // Trigger on instruction fetch
+        instruction_breakpoint.set_execute(true);
+        // Match on address, not data value
+        instruction_breakpoint.set_select(false);
+
+        let tdata1_val = X::build_new_exec_tdata1(trigger_type, instruction_breakpoint.0);
+
+        self.interface.write_csr(TDATA1, 0)?;
+        self.interface.write_csr(TDATA2, addr)?;
+        self.interface.write_csr(TDATA1, tdata1_val)?;
+
+        Ok(())
+    }
+
+    /// Clears trigger `unit_index`. A running core is halted for the change, and resumed after.
+    pub fn clear_hw_breakpoint(&mut self, unit_index: usize) -> Result<(), Error> {
+        // This can be called w/o halting the core via Session::new -
+        // temporarily halt if not halted.
+        tracing::info!("Clearing breakpoint {}", unit_index);
+
+        let was_running = !self.core_halted()?;
+        if was_running {
+            self.halt(Duration::from_millis(100))?;
+        }
+
+        const TSELECT: u16 = 0x7a0;
+        const TDATA1: u16 = 0x7a1;
+        const TDATA2: u16 = 0x7a2;
+
+        self.interface.write_csr(TSELECT, unit_index as u64)?;
+        self.interface.write_csr(TDATA1, 0)?;
+        self.interface.write_csr(TDATA2, 0)?;
+
+        if was_running {
+            self.resume_core()?;
+        }
+
+        Ok(())
+    }
 }
 
-// ── CoreInterface implementation ──────────────────────────────────────────────
+// ── CoreInterface and CoreDriver implementations ─────────────────────────────
 
 impl<X: XlenMode> CoreInterface for RiscvCore<'_, X> {
+    fn read_core_reg(&mut self, address: RegisterId) -> Result<RegisterValue, Error> {
+        self.with_fpu_for(address, |interface| interface.read_csr(address.0))
+            .map(X::csr_to_register_value)
+            .map_err(Error::from)
+    }
+
+    fn write_core_reg(&mut self, address: RegisterId, value: RegisterValue) -> Result<(), Error> {
+        let v = X::register_value_to_csr(value)?;
+        if address == X::program_counter().id {
+            self.state.pc_written = true;
+        }
+        self.with_fpu_for(address, |interface| interface.write_csr(address.0, v))
+            .map_err(Error::from)
+    }
+
+    fn registers(&self) -> &'static CoreRegisters {
+        let (fp_present, rv32e) = match self.state.instruction_set {
+            Some(InstructionSet::Riscv { f, e, .. }) => (f, e),
+            _ => (false, false),
+        };
+        X::registers(fp_present, rv32e)
+    }
+
+    fn program_counter(&self) -> &'static CoreRegister {
+        X::program_counter()
+    }
+
+    fn frame_pointer(&self) -> &'static CoreRegister {
+        X::frame_pointer()
+    }
+
+    fn stack_pointer(&self) -> &'static CoreRegister {
+        X::stack_pointer()
+    }
+
+    fn return_address(&self) -> &'static CoreRegister {
+        X::return_address()
+    }
+
+    fn architecture(&self) -> Architecture {
+        Architecture::Riscv
+    }
+
+    fn core_type(&self) -> CoreType {
+        X::core_type()
+    }
+
+    fn is_64_bit(&self) -> bool {
+        matches!(X::core_type(), CoreType::Riscv64)
+    }
+
+    fn instruction_set(&mut self) -> Result<InstructionSet, Error> {
+        Ok(self.state.instruction_set::<X>(&mut self.interface)?)
+    }
+
+    fn floating_point_register_count(&mut self) -> Result<usize, Error> {
+        Ok(self
+            .registers()
+            .all_registers()
+            .filter(|r| r.register_has_role(crate::RegisterRole::FloatingPoint))
+            .count())
+    }
+
+    fn fpu_support(&mut self) -> Result<bool, Error> {
+        Ok(matches!(
+            self.instruction_set()?,
+            InstructionSet::Riscv { f: true, .. }
+        ))
+    }
+}
+
+impl<X: XlenMode> CoreDriver for RiscvCore<'_, X> {
+    fn common_state(&self) -> &CommonCoreState {
+        self.common
+    }
+
     fn wait_for_core_halted(&mut self, timeout: Duration) -> Result<(), Error> {
         self.interface.wait_for_core_halted(timeout)?;
+        // Unknown until the next status read: the halt reason was not read.
+        self.common.status = CoreStatus::Unknown;
         self.on_halted()?;
         self.state.pc_written = false;
         Ok(())
@@ -514,72 +753,25 @@ impl<X: XlenMode> CoreInterface for RiscvCore<'_, X> {
     }
 
     fn status(&mut self) -> Result<CoreStatus, Error> {
-        // TODO: We should use hartsum to determine if any hart is halted
-        //       quickly
-        let status: Dmstatus = self.interface.read_dm_register()?;
-
-        if !status.allhalted() {
-            // The hart can leave the call without the debugger, for example through a reset.
-            self.state.semihosting_command = None;
-        }
-
-        if status.allhalted() {
-            // determine reason for halt
-            let dcsr = Dcsr(self.interface.read_csr(0x7b0)? as u32);
-
-            let reason = match dcsr.cause() {
-                // An ebreak instruction was hit
-                1 => {
-                    if let Some(cmd) = self.check_for_semihosting()? {
-                        HaltReason::Breakpoint(BreakpointCause::Semihosting(cmd))
-                    } else {
-                        HaltReason::Breakpoint(BreakpointCause::Software)
-                    }
-                    // TODO: Add testcase to probe-rs-debugger-test to validate
-                    //       semihosting exit/abort work and unknown semihosting
-                    //       operations are skipped
-                }
-                // Trigger module caused halt
-                2 => HaltReason::Breakpoint(BreakpointCause::Hardware),
-                // Debugger requested a halt
-                3 => HaltReason::Request,
-                // Core halted after single step
-                4 => HaltReason::Step,
-                // Core halted directly after reset
-                5 => HaltReason::Exception,
-                // Reserved for future use in specification
-                _ => HaltReason::Unknown,
-            };
-
-            Ok(CoreStatus::Halted(reason))
-        } else if status.allrunning() {
-            Ok(CoreStatus::Running)
-        } else if status.allunavail() {
-            // A hart can be temporarily unavailable while its clock or reset
-            // state changes. Report an unknown state and let the caller poll
-            // again instead of treating this as a mixed running/halted state.
-            Ok(CoreStatus::Unknown)
-        } else {
-            Err(Error::Other(
-                "Some cores are running while some are halted, this should not happen.".to_string(),
-            ))
-        }
+        let status = self.read_status()?;
+        self.common.status = status;
+        Ok(status)
     }
 
     fn halt(&mut self, timeout: Duration) -> Result<CoreInformation, Error> {
         self.interface.halt(timeout)?;
+        // Unknown until the next status read: the halt reason was not read.
+        self.common.status = CoreStatus::Unknown;
         self.on_halted()?;
         Ok(self.interface.core_info()?)
     }
 
     fn run(&mut self) -> Result<(), Error> {
-        // Before we run, we always perform a single instruction step, to
-        // account for possible breakpoints that might get us stuck on the
-        // current instruction.
-        if !self.state.pc_written {
+        // Step past a breakpoint on the current instruction first, or the core halts on it
+        // again. Step only then: a hart that the firmware stalled cannot step.
+        if !self.state.pc_written && self.breakpoint_at_pc()? {
             self.step()?;
         }
-        // resume the core.
         self.resume_core()?;
         Ok(())
     }
@@ -591,6 +783,7 @@ impl<X: XlenMode> CoreInterface for RiscvCore<'_, X> {
     }
 
     fn reset_and_halt(&mut self, timeout: Duration) -> Result<CoreInformation, Error> {
+        self.common.status = CoreStatus::Unknown;
         self.sequence
             .reset_system_and_halt(&mut self.interface, timeout)?;
         // Chip reset clears hardware breakpoint state
@@ -622,7 +815,12 @@ impl<X: XlenMode> CoreInterface for RiscvCore<'_, X> {
             if let InstructionSet::Riscv { c: true, .. } = self.instruction_set()? {
                 // We may have been halted by either an EBREAK or a C.EBREAK instruction.
                 // We need to read back the instruction to determine how many bytes to skip.
-                let instruction = self.read_word_32(debug_pc.try_into().unwrap())?;
+                // Its first halfword says whether it is compressed, and with compressed
+                // instructions it is only 2-byte aligned. Read the word that holds it, because
+                // not every core supports 16-bit memory access.
+                let address: u64 = debug_pc.try_into().unwrap();
+                let word = self.read_word_32(address & !3)?;
+                let instruction = word >> ((address & 2) * 8);
                 if instruction & 0x3 != 0x3 {
                     // Compressed instruction.
                     debug_pc.increment_address(2)?;
@@ -637,11 +835,12 @@ impl<X: XlenMode> CoreInterface for RiscvCore<'_, X> {
             return Ok(CoreInformation {
                 pc: debug_pc.try_into()?,
             });
-        } else if matches!(
-            halt_reason,
-            CoreStatus::Halted(HaltReason::Breakpoint(BreakpointCause::Hardware))
-        ) {
-            // If we are halted on a hardware breakpoint.
+        }
+
+        // A hardware breakpoint on the current instruction would halt the step before the
+        // instruction runs, also when the core halted for another reason, such as a step.
+        let on_trigger = self.trigger_at_pc(halt_reason)?;
+        if on_trigger {
             self.enable_breakpoints(false)?;
         }
 
@@ -664,6 +863,7 @@ impl<X: XlenMode> CoreInterface for RiscvCore<'_, X> {
             if let Err(e) = self.interface.halt(Duration::from_millis(100)) {
                 tracing::warn!("Could not force halt after failed single step: {:?}", e);
             }
+            self.common.status = CoreStatus::Unknown;
         }
 
         // Restore step configuration unconditionally, even after a failed step.
@@ -675,11 +875,7 @@ impl<X: XlenMode> CoreInterface for RiscvCore<'_, X> {
         self.interface.write_csr(0x7b0, u64::from(dcsr.0))?;
 
         // Re-enable breakpoints before we continue.
-        if matches!(
-            halt_reason,
-            CoreStatus::Halted(HaltReason::Breakpoint(BreakpointCause::Hardware))
-        ) {
-            // If we are halted on a hardware breakpoint.
+        if on_trigger {
             self.enable_breakpoints(true)?;
         }
 
@@ -690,21 +886,6 @@ impl<X: XlenMode> CoreInterface for RiscvCore<'_, X> {
         self.on_halted()?;
         self.state.pc_written = false;
         Ok(CoreInformation { pc: pc.try_into()? })
-    }
-
-    fn read_core_reg(&mut self, address: RegisterId) -> Result<RegisterValue, Error> {
-        self.with_fpu_for(address, |interface| interface.read_csr(address.0))
-            .map(X::csr_to_register_value)
-            .map_err(Error::from)
-    }
-
-    fn write_core_reg(&mut self, address: RegisterId, value: RegisterValue) -> Result<(), Error> {
-        let v = X::register_value_to_csr(value)?;
-        if address == X::program_counter().id {
-            self.state.pc_written = true;
-        }
-        self.with_fpu_for(address, |interface| interface.write_csr(address.0, v))
-            .map_err(Error::from)
     }
 
     fn available_breakpoint_units(&mut self) -> Result<u32, Error> {
@@ -718,7 +899,7 @@ impl<X: XlenMode> CoreInterface for RiscvCore<'_, X> {
         }
     }
 
-    /// See docs on the [`CoreInterface::hw_breakpoints`] trait.
+    /// See docs on the [`CoreDriver::hw_breakpoints`] trait.
     ///
     /// NOTE: For riscv, this assumes that only execution breakpoints are used.
     fn hw_breakpoints(&mut self) -> Result<Vec<Option<u64>>, Error> {
@@ -816,130 +997,16 @@ impl<X: XlenMode> CoreInterface for RiscvCore<'_, X> {
         Ok(())
     }
 
-    fn set_hw_breakpoint(&mut self, bp_unit_index: usize, addr: u64) -> Result<(), Error> {
-        let addr = X::validate_bp_address(addr)?;
-
-        const TSELECT: u16 = 0x7a0;
-        const TDATA1: u16 = 0x7a1;
-        const TDATA2: u16 = 0x7a2;
-
-        tracing::info!("Setting breakpoint {} at {:#x}", bp_unit_index, addr);
-
-        // select requested trigger
-        self.interface.write_csr(TSELECT, bp_unit_index as u64)?;
-
-        // Verify the trigger is a supported type for execution breakpoints:
-        // type 2 = mcontrol (spec 0.13), type 6 = mcontrol6 (spec 1.0).
-        let (trigger_type, _) = X::unpack_tdata1(self.interface.read_csr(TDATA1)?);
-        if trigger_type != 2 && trigger_type != 6 {
-            return Err(RiscvError::UnexpectedTriggerType(trigger_type).into());
-        }
-
-        // Build the control word. Bits 0–15 are position-compatible between
-        // mcontrol and mcontrol6, so a single Mcontrol value covers both.
-        let mut instruction_breakpoint = Mcontrol(0);
-        // Enter debug mode on trigger fire
-        instruction_breakpoint.set_action(1);
-        // Exact address match
-        instruction_breakpoint.set_match(0);
-        instruction_breakpoint.set_m(true);
-        instruction_breakpoint.set_u(true);
-        // Trigger on instruction fetch
-        instruction_breakpoint.set_execute(true);
-        // Match on address, not data value
-        instruction_breakpoint.set_select(false);
-
-        let tdata1_val = X::build_new_exec_tdata1(trigger_type, instruction_breakpoint.0);
-
-        self.interface.write_csr(TDATA1, 0)?;
-        self.interface.write_csr(TDATA2, addr)?;
-        self.interface.write_csr(TDATA1, tdata1_val)?;
-
-        Ok(())
+    fn set_hw_breakpoint(&mut self, unit_index: usize, addr: u64) -> Result<(), Error> {
+        RiscvCore::set_hw_breakpoint(self, unit_index, addr)
     }
 
     fn clear_hw_breakpoint(&mut self, unit_index: usize) -> Result<(), Error> {
-        // This can be called w/o halting the core via Session::new -
-        // temporarily halt if not halted.
-        tracing::info!("Clearing breakpoint {}", unit_index);
-
-        let was_running = !self.core_halted()?;
-        if was_running {
-            self.halt(Duration::from_millis(100))?;
-        }
-
-        const TSELECT: u16 = 0x7a0;
-        const TDATA1: u16 = 0x7a1;
-        const TDATA2: u16 = 0x7a2;
-
-        self.interface.write_csr(TSELECT, unit_index as u64)?;
-        self.interface.write_csr(TDATA1, 0)?;
-        self.interface.write_csr(TDATA2, 0)?;
-
-        if was_running {
-            self.resume_core()?;
-        }
-
-        Ok(())
-    }
-
-    fn registers(&self) -> &'static CoreRegisters {
-        let (fp_present, rv32e) = match self.state.instruction_set {
-            Some(InstructionSet::Riscv { f, e, .. }) => (f, e),
-            _ => (false, false),
-        };
-        X::registers(fp_present, rv32e)
-    }
-
-    fn program_counter(&self) -> &'static CoreRegister {
-        X::program_counter()
-    }
-
-    fn frame_pointer(&self) -> &'static CoreRegister {
-        X::frame_pointer()
-    }
-
-    fn stack_pointer(&self) -> &'static CoreRegister {
-        X::stack_pointer()
-    }
-
-    fn return_address(&self) -> &'static CoreRegister {
-        X::return_address()
+        RiscvCore::clear_hw_breakpoint(self, unit_index)
     }
 
     fn hw_breakpoints_enabled(&self) -> bool {
         self.state.hw_breakpoints_enabled
-    }
-
-    fn architecture(&self) -> Architecture {
-        Architecture::Riscv
-    }
-
-    fn core_type(&self) -> CoreType {
-        X::core_type()
-    }
-
-    fn is_64_bit(&self) -> bool {
-        matches!(X::core_type(), CoreType::Riscv64)
-    }
-
-    fn instruction_set(&mut self) -> Result<InstructionSet, Error> {
-        Ok(self.state.instruction_set::<X>(&mut self.interface)?)
-    }
-
-    fn floating_point_register_count(&mut self) -> Result<usize, Error> {
-        Ok(self
-            .registers()
-            .all_registers()
-            .filter(|r| r.register_has_role(crate::RegisterRole::FloatingPoint))
-            .count())
-    }
-
-    fn fpu_support(&mut self) -> Result<bool, Error> {
-        Ok(matches!(
-            self.instruction_set()?,
-            InstructionSet::Riscv { f: true, .. }
-        ))
     }
 
     fn reset_catch_set(&mut self) -> Result<(), Error> {
@@ -971,7 +1038,7 @@ impl<X: XlenMode> CoreMemoryInterface for RiscvCore<'_, X> {
 }
 
 #[derive(Debug)]
-/// Flags used to control the [`SpecificCoreState`](crate::core::SpecificCoreState) for RiscV architecture
+/// The state that the RISC-V architecture code caches about a core between attaches.
 pub struct RiscvCoreState {
     /// A flag to remember whether we want to use hw_breakpoints during stepping of the core.
     hw_breakpoints_enabled: bool,

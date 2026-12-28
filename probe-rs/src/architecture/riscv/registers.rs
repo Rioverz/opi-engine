@@ -44,7 +44,8 @@ pub const ZERO: CoreRegister = CoreRegister {
     id: RegisterId(0x1000),
     dwarf_id: Some(0),
     data_type: RegisterDataType::UnsignedInteger(32),
-    unwind_rule: UnwindRule::Clear,
+    // Hardwired to zero, so every frame has the same value.
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const RA: CoreRegister = CoreRegister {
@@ -113,7 +114,7 @@ pub(crate) const FP: CoreRegister = CoreRegister {
     id: RegisterId(0x1008),
     dwarf_id: Some(8),
     data_type: RegisterDataType::UnsignedInteger(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 // S0 and S1 need to be referenceable as constants in other parts of the architecture specific code.
@@ -127,7 +128,7 @@ pub const S1: CoreRegister = CoreRegister {
     id: RegisterId(0x1009),
     dwarf_id: Some(9),
     data_type: RegisterDataType::UnsignedInteger(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const A0: CoreRegister = CoreRegister {
@@ -207,7 +208,7 @@ pub(crate) const S2: CoreRegister = CoreRegister {
     id: RegisterId(0x1012),
     dwarf_id: Some(18),
     data_type: RegisterDataType::UnsignedInteger(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const S3: CoreRegister = CoreRegister {
@@ -215,7 +216,7 @@ pub(crate) const S3: CoreRegister = CoreRegister {
     id: RegisterId(0x1013),
     dwarf_id: Some(19),
     data_type: RegisterDataType::UnsignedInteger(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const S4: CoreRegister = CoreRegister {
@@ -223,7 +224,7 @@ pub(crate) const S4: CoreRegister = CoreRegister {
     id: RegisterId(0x1014),
     dwarf_id: Some(20),
     data_type: RegisterDataType::UnsignedInteger(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const S5: CoreRegister = CoreRegister {
@@ -231,7 +232,7 @@ pub(crate) const S5: CoreRegister = CoreRegister {
     id: RegisterId(0x1015),
     dwarf_id: Some(21),
     data_type: RegisterDataType::UnsignedInteger(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const S6: CoreRegister = CoreRegister {
@@ -239,7 +240,7 @@ pub(crate) const S6: CoreRegister = CoreRegister {
     id: RegisterId(0x1016),
     dwarf_id: Some(22),
     data_type: RegisterDataType::UnsignedInteger(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const S7: CoreRegister = CoreRegister {
@@ -247,7 +248,7 @@ pub(crate) const S7: CoreRegister = CoreRegister {
     id: RegisterId(0x1017),
     dwarf_id: Some(23),
     data_type: RegisterDataType::UnsignedInteger(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const S8: CoreRegister = CoreRegister {
@@ -255,7 +256,7 @@ pub(crate) const S8: CoreRegister = CoreRegister {
     id: RegisterId(0x1018),
     dwarf_id: Some(24),
     data_type: RegisterDataType::UnsignedInteger(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const S9: CoreRegister = CoreRegister {
@@ -263,7 +264,7 @@ pub(crate) const S9: CoreRegister = CoreRegister {
     id: RegisterId(0x1019),
     dwarf_id: Some(25),
     data_type: RegisterDataType::UnsignedInteger(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const S10: CoreRegister = CoreRegister {
@@ -271,7 +272,7 @@ pub(crate) const S10: CoreRegister = CoreRegister {
     id: RegisterId(0x101A),
     dwarf_id: Some(26),
     data_type: RegisterDataType::UnsignedInteger(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const S11: CoreRegister = CoreRegister {
@@ -279,7 +280,7 @@ pub(crate) const S11: CoreRegister = CoreRegister {
     id: RegisterId(0x101B),
     dwarf_id: Some(27),
     data_type: RegisterDataType::UnsignedInteger(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const T3: CoreRegister = CoreRegister {
@@ -346,6 +347,14 @@ pub(crate) const MSTATUS: CoreRegister = CoreRegister {
     unwind_rule: UnwindRule::Preserve,
 };
 
+pub(crate) const MSCRATCH: CoreRegister = CoreRegister {
+    roles: &[RegisterRole::Core("mscratch")],
+    id: RegisterId(0x340),
+    dwarf_id: Some(DWARF_CSR_BASE + 0x340),
+    data_type: RegisterDataType::UnsignedInteger(32),
+    unwind_rule: UnwindRule::Preserve,
+};
+
 // ── Floating-point CSRs (32-bit in both RV32 and RV64) ───────────────────────
 
 pub(crate) const FFLAGS: CoreRegister = CoreRegister {
@@ -370,7 +379,7 @@ pub(crate) const FCSR: CoreRegister = CoreRegister {
         RegisterRole::FloatingPointStatus,
     ],
     id: RegisterId(0x003),
-    dwarf_id: None,
+    dwarf_id: Some(DWARF_CSR_BASE + 0x003),
     data_type: RegisterDataType::UnsignedInteger(32),
     unwind_rule: UnwindRule::Clear,
 };
@@ -482,7 +491,7 @@ pub(crate) const FS0_FP: CoreRegister = CoreRegister {
     id: RegisterId(0x1028),
     dwarf_id: Some(40),
     data_type: RegisterDataType::FloatingPoint(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const FS1_FP: CoreRegister = CoreRegister {
@@ -494,7 +503,7 @@ pub(crate) const FS1_FP: CoreRegister = CoreRegister {
     id: RegisterId(0x1029),
     dwarf_id: Some(41),
     data_type: RegisterDataType::FloatingPoint(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const FA0: CoreRegister = CoreRegister {
@@ -602,7 +611,7 @@ pub(crate) const FS2_FP: CoreRegister = CoreRegister {
     id: RegisterId(0x1032),
     dwarf_id: Some(50),
     data_type: RegisterDataType::FloatingPoint(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const FS3_FP: CoreRegister = CoreRegister {
@@ -614,7 +623,7 @@ pub(crate) const FS3_FP: CoreRegister = CoreRegister {
     id: RegisterId(0x1033),
     dwarf_id: Some(51),
     data_type: RegisterDataType::FloatingPoint(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const FS4_FP: CoreRegister = CoreRegister {
@@ -626,7 +635,7 @@ pub(crate) const FS4_FP: CoreRegister = CoreRegister {
     id: RegisterId(0x1034),
     dwarf_id: Some(52),
     data_type: RegisterDataType::FloatingPoint(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const FS5_FP: CoreRegister = CoreRegister {
@@ -638,7 +647,7 @@ pub(crate) const FS5_FP: CoreRegister = CoreRegister {
     id: RegisterId(0x1035),
     dwarf_id: Some(53),
     data_type: RegisterDataType::FloatingPoint(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const FS6_FP: CoreRegister = CoreRegister {
@@ -650,7 +659,7 @@ pub(crate) const FS6_FP: CoreRegister = CoreRegister {
     id: RegisterId(0x1036),
     dwarf_id: Some(54),
     data_type: RegisterDataType::FloatingPoint(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const FS7_FP: CoreRegister = CoreRegister {
@@ -662,7 +671,7 @@ pub(crate) const FS7_FP: CoreRegister = CoreRegister {
     id: RegisterId(0x1037),
     dwarf_id: Some(55),
     data_type: RegisterDataType::FloatingPoint(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const FS8_FP: CoreRegister = CoreRegister {
@@ -674,7 +683,7 @@ pub(crate) const FS8_FP: CoreRegister = CoreRegister {
     id: RegisterId(0x1038),
     dwarf_id: Some(56),
     data_type: RegisterDataType::FloatingPoint(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const FS9_FP: CoreRegister = CoreRegister {
@@ -686,7 +695,7 @@ pub(crate) const FS9_FP: CoreRegister = CoreRegister {
     id: RegisterId(0x1039),
     dwarf_id: Some(57),
     data_type: RegisterDataType::FloatingPoint(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const FS10_FP: CoreRegister = CoreRegister {
@@ -698,7 +707,7 @@ pub(crate) const FS10_FP: CoreRegister = CoreRegister {
     id: RegisterId(0x103A),
     dwarf_id: Some(58),
     data_type: RegisterDataType::FloatingPoint(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const FS11_FP: CoreRegister = CoreRegister {
@@ -710,7 +719,7 @@ pub(crate) const FS11_FP: CoreRegister = CoreRegister {
     id: RegisterId(0x103B),
     dwarf_id: Some(59),
     data_type: RegisterDataType::FloatingPoint(32),
-    unwind_rule: UnwindRule::Clear,
+    unwind_rule: UnwindRule::Preserve,
 };
 
 pub(crate) const FT8: CoreRegister = CoreRegister {
@@ -790,7 +799,7 @@ pub static RISCV_WITH_FP_CORE_REGISTERS: LazyLock<CoreRegisters> = LazyLock::new
 // Non-FPU registers
 static RISCV_COMMON_REGS_SET: &[CoreRegister] = &[
     ZERO, RA, SP, GP, TP, T0, T1, T2, FP, S1, A0, A1, A2, A3, A4, A5, A6, A7, S2, S3, S4, S5, S6,
-    S7, S8, S9, S10, S11, T3, T4, T5, T6, PC, MEPC, MCAUSE, MSTATUS,
+    S7, S8, S9, S10, S11, T3, T4, T5, T6, PC, MEPC, MCAUSE, MSTATUS, MSCRATCH,
 ];
 
 // FPU registers

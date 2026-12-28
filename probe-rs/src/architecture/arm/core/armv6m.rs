@@ -3,12 +3,13 @@
 use super::{
     CortexMState, Dfsr,
     cortex_m::{
-        SLEEPING_HALT_TIMEOUT, clear_step_before_reset, enable_halting_debug, exit_halt,
-        set_vector_catch,
+        SLEEPING_HALT_TIMEOUT, clear_dfsr_if_set, clear_step_before_reset, exit_halt,
+        read_debug_status,
     },
-    dwt_watchpoint::{self, watchpoint_registers},
+    dwt_watchpoint,
     registers::cortex_m::*,
 };
+use crate::core::{CommonCoreState, CoreDriver};
 use crate::{
     Architecture, BreakpointCause, CoreInformation, CoreInterface, CoreRegister, CoreStatus,
     CoreType, HaltReason, InstructionSet, MemoryInterface, MemoryMappedRegister,
@@ -419,6 +420,9 @@ pub(crate) struct Armv6m<'probe> {
 
     state: &'probe mut CortexMState,
 
+    /// The state of the core that is the same for every architecture.
+    common: &'probe mut CommonCoreState,
+
     sequence: Arc<dyn ArmDebugSequence>,
 }
 
@@ -426,6 +430,7 @@ impl<'probe> Armv6m<'probe> {
     pub(crate) fn new(
         mut memory: Box<dyn ArmMemoryInterface + 'probe>,
         state: &'probe mut CortexMState,
+        common: &'probe mut CommonCoreState,
         sequence: Arc<dyn ArmDebugSequence>,
     ) -> Result<Self, ArmError> {
         if !state.initialized() {
@@ -452,42 +457,62 @@ impl<'probe> Armv6m<'probe> {
 
             memory.write_word_32(Dfsr::get_mmio_address(), dfsr_clear.into())?;
 
-            state.current_state = core_state;
+            common.status = core_state;
             state.initialize();
         }
 
         Ok(Self {
             memory,
             state,
+            common,
             sequence,
         })
     }
 
     fn set_core_status(&mut self, new_status: CoreStatus) {
-        super::update_core_status(&mut self.memory, &mut self.state.current_state, new_status);
+        // A match belongs to the halt it was read at
+        if !new_status.is_halted() {
+            self.state.watchpoints.forget_matched();
+        }
+        super::update_core_status(&mut self.memory, &mut self.common.status, new_status);
     }
 
+    /// Poll the status until `predicate` accepts it, and return that status.
     fn wait_for_status(
         &mut self,
         timeout: Duration,
         predicate: impl Fn(CoreStatus) -> bool,
-    ) -> Result<(), Error> {
+    ) -> Result<CoreStatus, Error> {
         let start = Instant::now();
+        // The wait is for a halt, which the first poll usually finds, so it reads DFSR together
+        // with DHCSR. A core still running after that is polled with DHCSR alone.
+        let mut expect_halt = true;
 
-        while !predicate(self.read_status()?) {
+        loop {
+            let status = self.read_status(expect_halt)?;
+            if predicate(status) {
+                return Ok(status);
+            }
             if start.elapsed() >= timeout {
                 return Err(Error::Arm(ArmError::Timeout));
             }
+            expect_halt = false;
             // Wait a bit before polling again.
             std::thread::sleep(Duration::from_millis(1));
         }
-
-        Ok(())
     }
 
-    /// Reads the core status from DHCSR, and DFSR when halted
-    fn read_status(&mut self) -> Result<crate::core::CoreStatus, Error> {
-        let dhcsr = Dhcsr(self.memory.read_word_32(Dhcsr::get_mmio_address())?);
+    /// Read the core status, and update the cached one.
+    ///
+    /// `expect_halt` reads DHCSR and DFSR in one batch, see [`read_debug_status`].
+    fn read_status(&mut self, expect_halt: bool) -> Result<CoreStatus, Error> {
+        let (dhcsr, dfsr) = read_debug_status(&mut *self.memory, expect_halt)?;
+
+        self.state.restore_after_debug_reset(
+            &mut *self.memory,
+            &mut self.common.status,
+            dhcsr.c_debugen(),
+        )?;
 
         if dhcsr.s_lockup() {
             tracing::debug!(
@@ -501,7 +526,7 @@ impl<'probe> Armv6m<'probe> {
 
         if dhcsr.s_sleep() {
             // Check if we assumed the core to be halted
-            if self.state.current_state.is_halted() {
+            if self.common.status.is_halted() {
                 tracing::warn!("Expected core to be halted, but core is running");
             }
 
@@ -511,30 +536,35 @@ impl<'probe> Armv6m<'probe> {
 
         // TODO: Handle lockup
 
-        if dhcsr.s_halt() {
-            let dfsr = Dfsr(self.memory.read_word_32(Dfsr::get_mmio_address())?);
-
+        if let Some(dfsr) = dfsr {
             let mut reason = dfsr.halt_reason();
+            if reason != HaltReason::Unknown {
+                // Before the DFSR clear and any FUNCTION read
+                dwt_watchpoint::note_halt(
+                    &mut *self.memory,
+                    &mut self.state.watchpoints,
+                    dfsr.dwttrap(),
+                );
+            }
             reason = self.state.resolve_halt_reason(reason);
 
             // Clear bits from Dfsr register
-            self.memory
-                .write_word_32(Dfsr::get_mmio_address(), Dfsr::clear_all().into())?;
+            clear_dfsr_if_set(&mut *self.memory, dfsr)?;
 
             // If the core was halted before, we cannot read the halt reason from the chip,
             // because we clear it directly after reading.
-            if self.state.current_state.is_halted() {
+            if self.common.status.is_halted() {
                 // There shouldn't be any bits set, otherwise it means
                 // that the reason for the halt has changed. No bits set
                 // means that we have an unknown HaltReason.
                 if reason == HaltReason::Unknown {
-                    tracing::debug!("Cached halt reason: {:?}", self.state.current_state);
-                    return Ok(self.state.current_state);
+                    tracing::debug!("Cached halt reason: {:?}", self.common.status);
+                    return Ok(self.common.status);
                 }
 
                 tracing::debug!(
                     "Reason for halt has changed, old reason was {:?}, new reason is {:?}",
-                    &self.state.current_state,
+                    &self.common.status,
                     &reason
                 );
             }
@@ -559,7 +589,7 @@ impl<'probe> Armv6m<'probe> {
         }
 
         // Core is neither halted nor sleeping, so we assume it is running.
-        if self.state.current_state.is_halted() {
+        if self.common.status.is_halted() {
             tracing::warn!("Core is running, but we expected it to be halted");
         }
 
@@ -567,12 +597,103 @@ impl<'probe> Armv6m<'probe> {
 
         Ok(CoreStatus::Running)
     }
+
+    /// Reads the breakpoint units, as `hw_breakpoints` does. With `skip_undecodable`, a unit whose
+    /// value cannot be decoded reads as `None`: a unit with BP_MATCH 0, which never matches, or 3,
+    /// which matches both halfwords. A failed read still fails.
+    fn breakpoint_units(&mut self, skip_undecodable: bool) -> Result<Vec<Option<u64>>, Error> {
+        let mut breakpoints = vec![];
+        let num_hw_breakpoints = self.available_breakpoint_units()? as usize;
+        for bp_unit_index in 0..num_hw_breakpoints {
+            let reg_addr = BpCompx::get_mmio_address() + (bp_unit_index * size_of::<u32>()) as u64;
+            // The raw breakpoint address as read from memory
+            let register_value = self.memory.read_word_32(reg_addr)?;
+            if BpCompx::from(register_value).enable() {
+                match BpCompx::get_breakpoint_comparator(register_value) {
+                    Ok(breakpoint) => breakpoints.push(Some(breakpoint as u64)),
+                    Err(_) if skip_undecodable => breakpoints.push(None),
+                    Err(error) => return Err(error),
+                }
+            } else {
+                breakpoints.push(None);
+            }
+        }
+        Ok(breakpoints)
+    }
 }
 
 impl CoreInterface for Armv6m<'_> {
+    fn read_core_reg(&mut self, address: RegisterId) -> Result<RegisterValue, Error> {
+        if self.common.status.is_halted() {
+            let val = super::cortex_m::read_core_reg(&mut *self.memory, address)?;
+            Ok(val.into())
+        } else {
+            Err(Error::Arm(ArmError::CoreNotHalted))
+        }
+    }
+
+    fn write_core_reg(&mut self, address: RegisterId, value: RegisterValue) -> Result<(), Error> {
+        if self.common.status.is_halted() {
+            super::cortex_m::write_core_reg(&mut *self.memory, address, value.try_into()?)?;
+            if address == self.program_counter().id() {
+                self.state.pc_written = true;
+            }
+            Ok(())
+        } else {
+            Err(Error::Arm(ArmError::CoreNotHalted))
+        }
+    }
+
+    fn registers(&self) -> &'static CoreRegisters {
+        &CORTEX_M_CORE_REGISTERS
+    }
+
+    fn program_counter(&self) -> &'static CoreRegister {
+        &PC
+    }
+
+    fn frame_pointer(&self) -> &'static CoreRegister {
+        &FP
+    }
+
+    fn stack_pointer(&self) -> &'static CoreRegister {
+        &SP
+    }
+
+    fn return_address(&self) -> &'static CoreRegister {
+        &RA
+    }
+
+    fn architecture(&self) -> Architecture {
+        Architecture::Arm
+    }
+
+    fn core_type(&self) -> CoreType {
+        CoreType::Armv6m
+    }
+
+    fn instruction_set(&mut self) -> Result<InstructionSet, Error> {
+        Ok(InstructionSet::Thumb2)
+    }
+
+    fn fpu_support(&mut self) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    fn floating_point_register_count(&mut self) -> Result<usize, Error> {
+        Ok(0)
+    }
+}
+
+impl CoreDriver for Armv6m<'_> {
+    fn common_state(&self) -> &CommonCoreState {
+        self.common
+    }
+
     fn wait_for_core_halted(&mut self, timeout: Duration) -> Result<(), Error> {
         // Wait until halted state is active again.
-        self.wait_for_status(timeout, |s| s.is_halted())
+        self.wait_for_status(timeout, |s| s.is_halted())?;
+        Ok(())
     }
 
     fn core_halted(&mut self) -> Result<bool, Error> {
@@ -586,7 +707,7 @@ impl CoreInterface for Armv6m<'_> {
     }
 
     fn status(&mut self) -> Result<crate::core::CoreStatus, Error> {
-        let status = self.read_status()?;
+        let status = self.read_status(self.common.status.is_halted())?;
         if !status.is_halted() {
             // The core can leave the call without the debugger, for example through a reset.
             // `step` must keep the call, because it can halt at the same `BKPT` again.
@@ -597,6 +718,8 @@ impl CoreInterface for Armv6m<'_> {
 
     fn halt(&mut self, timeout: Duration) -> Result<CoreInformation, Error> {
         // TODO: Generic halt support
+        self.state
+            .check_debug_reset(&mut *self.memory, &mut self.common.status)?;
         self.state.clear_pending_step();
         self.state.pc_written = false;
 
@@ -620,13 +743,28 @@ impl CoreInterface for Armv6m<'_> {
     }
 
     fn run(&mut self) -> Result<(), Error> {
-        // Before we run, we always perform a single instruction step, to account for possible
-        // breakpoints that might get us stuck on the current instruction. If the PC was written
-        // since we halted, the core is no longer on that instruction and there is nothing to
-        // step over.
-        if !self.state.pc_written {
+        // A breakpoint at the PC would halt the core again at once, so step over it first:
+        // the breakpoint the core halted on, unless the PC was written since, or an enabled
+        // breakpoint unit at the PC, whatever the halt. Any other halt is released with no
+        // step, so a watchpoint hit in that instruction is not lost.
+        let on_breakpoint = !self.state.pc_written
+            && matches!(
+                self.common.status,
+                CoreStatus::Halted(HaltReason::Breakpoint(_))
+            );
+        let halted = matches!(self.common.status, CoreStatus::Halted(_));
+        if on_breakpoint
+            || (halted
+                && super::cortex_m::breakpoint_unit_at_pc(self, |core| {
+                    core.breakpoint_units(true)
+                })?)
+        {
             self.step()?;
             self.state.clear_pending_step();
+            // A halt the step raised itself, such as a watchpoint, stays for the caller
+            if !super::cortex_m::step_lets_run_go_on(self.common.status) {
+                return Ok(());
+            }
         }
         self.state.pc_written = false;
 
@@ -649,6 +787,8 @@ impl CoreInterface for Armv6m<'_> {
         // Invalidate cached state: chip reset clears FP_CTRL and core status
         self.set_core_status(CoreStatus::Unknown);
         self.state.hw_breakpoints_enabled = false;
+        // The reset can clear DEMCR, as on the RP2040.
+        self.state.try_restore_after_reset(&mut *self.memory);
         Ok(())
     }
 
@@ -690,6 +830,7 @@ impl CoreInterface for Armv6m<'_> {
         }
 
         self.reset_catch_clear()?;
+        self.state.restore_after_reset(&mut *self.memory)?;
 
         // try to read the program counter
         let pc_value = self.read_core_reg(self.program_counter().into())?;
@@ -701,11 +842,16 @@ impl CoreInterface for Armv6m<'_> {
     }
 
     fn step(&mut self) -> Result<CoreInformation, Error> {
-        // First check if we stopped on a breakpoint, because this requires special handling before we can continue.
+        let pass_bkpt =
+            super::cortex_m::step_passes_bkpt(self.common.status, self.state.pc_written);
+        // A breakpoint at the PC would stop the step at once, so the units go off for this one
+        // step: after a breakpoint halt, or when an enabled unit holds the PC, whatever the halt.
         let breakpoint_at_pc = if matches!(
-            self.state.current_state,
+            self.common.status,
             CoreStatus::Halted(HaltReason::Breakpoint(_))
-        ) {
+        ) || (matches!(self.common.status, CoreStatus::Halted(_))
+            && super::cortex_m::breakpoint_unit_at_pc(self, |core| core.breakpoint_units(true))?)
+        {
             let pc_before_step = self.read_core_reg(self.program_counter().into())?;
             self.enable_breakpoints(false)?;
             Some(pc_before_step)
@@ -720,13 +866,16 @@ impl CoreInterface for Armv6m<'_> {
         // The single-step might put the core in lockup state. Lockup isn't considered "halted"
         // so we can't use `wait_for_core_halted` here.
         // So we wait for halted OR lockup, and if we entered lockup we halt.
-        if let Err(err) = self.wait_for_status(Duration::from_millis(100), |s| {
+        let status = match self.wait_for_status(Duration::from_millis(100), |s| {
             matches!(s, CoreStatus::Halted(_) | CoreStatus::LockedUp)
         }) {
-            self.state.clear_pending_step();
-            return Err(err);
-        }
-        if self.read_status()? == CoreStatus::LockedUp {
+            Ok(status) => status,
+            Err(err) => {
+                self.state.clear_pending_step();
+                return Err(err);
+            }
+        };
+        if status == CoreStatus::LockedUp {
             self.halt(Duration::from_millis(100))?;
         }
 
@@ -737,10 +886,10 @@ impl CoreInterface for Armv6m<'_> {
         if let Some(pc_before_step) = breakpoint_at_pc {
             // If we were stopped on a software breakpoint, then we need to manually advance the PC, or else we will be stuck here forever.
             // A `b .` (branch to itself) also leaves the PC unchanged, so only skip a real `BKPT`.
-            if pc_before_step == pc_after_step
-                && !self
-                    .hw_breakpoints()?
-                    .contains(&pc_before_step.try_into().ok())
+            // The breakpoint units are off, so the same PC means the BKPT ran. Any halt but a
+            // breakpoint halt at this PC left that BKPT unrun, so its halt stays for the caller
+            if pass_bkpt
+                && pc_before_step == pc_after_step
                 && pc_before_step
                     .try_into()
                     .is_ok_and(|pc: u64| super::cortex_m::is_bkpt_at(self, pc))
@@ -752,11 +901,19 @@ impl CoreInterface for Armv6m<'_> {
                 // Advance the program counter by the architecture specific byte size of the BKPT instruction.
                 pc_after_step.increment_address(2)?;
                 self.write_core_reg(self.program_counter().into(), pc_after_step)?;
+                // The BKPT was passed, so the step ended as a step
+                self.set_core_status(CoreStatus::Halted(HaltReason::Step));
             }
             self.enable_breakpoints(true)?;
         }
 
-        self.state.semihosting_command = None;
+        // Only a call the step's own halt decoded stays
+        if !matches!(
+            self.common.status,
+            CoreStatus::Halted(HaltReason::Breakpoint(BreakpointCause::Semihosting(_)))
+        ) {
+            self.state.semihosting_command = None;
+        }
 
         // The core halted again, and any PC write above was this function's own doing.
         self.state.pc_written = false;
@@ -764,27 +921,6 @@ impl CoreInterface for Armv6m<'_> {
         Ok(CoreInformation {
             pc: pc_after_step.try_into()?,
         })
-    }
-
-    fn read_core_reg(&mut self, address: RegisterId) -> Result<RegisterValue, Error> {
-        if self.state.current_state.is_halted() {
-            let val = super::cortex_m::read_core_reg(&mut *self.memory, address)?;
-            Ok(val.into())
-        } else {
-            Err(Error::Arm(ArmError::CoreNotHalted))
-        }
-    }
-
-    fn write_core_reg(&mut self, address: RegisterId, value: RegisterValue) -> Result<(), Error> {
-        if self.state.current_state.is_halted() {
-            super::cortex_m::write_core_reg(&mut *self.memory, address, value.try_into()?)?;
-            if address == self.program_counter().id() {
-                self.state.pc_written = true;
-            }
-            Ok(())
-        } else {
-            Err(Error::Arm(ArmError::CoreNotHalted))
-        }
     }
 
     fn available_breakpoint_units(&mut self) -> Result<u32, Error> {
@@ -795,22 +931,9 @@ impl CoreInterface for Armv6m<'_> {
         Ok(register.num_code())
     }
 
-    /// See docs on the [`CoreInterface::hw_breakpoints`] trait
+    /// See docs on the [`CoreDriver::hw_breakpoints`] trait
     fn hw_breakpoints(&mut self) -> Result<Vec<Option<u64>>, Error> {
-        let mut breakpoints = vec![];
-        let num_hw_breakpoints = self.available_breakpoint_units()? as usize;
-        for bp_unit_index in 0..num_hw_breakpoints {
-            let reg_addr = BpCompx::get_mmio_address() + (bp_unit_index * size_of::<u32>()) as u64;
-            // The raw breakpoint address as read from memory
-            let register_value = self.memory.read_word_32(reg_addr)?;
-            if BpCompx::from(register_value).enable() {
-                let breakpoint = BpCompx::get_breakpoint_comparator(register_value)?;
-                breakpoints.push(Some(breakpoint as u64));
-            } else {
-                breakpoints.push(None);
-            }
-        }
-        Ok(breakpoints)
+        self.breakpoint_units(false)
     }
 
     fn enable_breakpoints(&mut self, state: bool) -> Result<(), Error> {
@@ -870,77 +993,51 @@ impl CoreInterface for Armv6m<'_> {
     }
 
     fn available_watchpoint_units(&mut self) -> Result<u32, Error> {
-        dwt_watchpoint::enable_dwt(&mut *self.memory)?;
-        dwt_watchpoint::units(&mut *self.memory)
-    }
-
-    fn hw_watchpoints(&mut self) -> Result<Vec<Option<u64>>, Error> {
-        let units = self.available_watchpoint_units()?;
-        dwt_watchpoint::in_use(&mut *self.memory, units)
+        dwt_watchpoint::units(&mut *self.memory, &mut self.state.watchpoints)
     }
 
     fn set_hw_watchpoint(
         &mut self,
-        unit_index: usize,
         addr: u64,
+        len: u32,
         access: WatchpointAccess,
     ) -> Result<(), Error> {
-        let registers = watchpoint_registers(valid_32bit_address(addr)?, access)?;
-        dwt_watchpoint::enable_dwt(&mut *self.memory)?;
-        dwt_watchpoint::write(&mut *self.memory, unit_index, registers)
+        let address = valid_32bit_address(addr)?;
+        dwt_watchpoint::set(
+            &mut *self.memory,
+            &mut self.state.watchpoints,
+            address,
+            len,
+            access,
+        )
     }
 
-    fn clear_hw_watchpoint(&mut self, unit_index: usize) -> Result<(), Error> {
-        dwt_watchpoint::clear(&mut *self.memory, unit_index)
+    fn clear_hw_watchpoint(&mut self, addr: u64) -> Result<(), Error> {
+        dwt_watchpoint::clear(&mut *self.memory, &mut self.state.watchpoints, addr)
     }
 
     fn clear_all_hw_watchpoints(&mut self) -> Result<(), Error> {
-        let units = self.available_watchpoint_units()?;
-        dwt_watchpoint::clear_all(&mut *self.memory, units)
+        dwt_watchpoint::clear_all(&mut *self.memory, &mut self.state.watchpoints)
     }
 
-    fn registers(&self) -> &'static CoreRegisters {
-        &CORTEX_M_CORE_REGISTERS
+    fn wipe_hw_watchpoints(&mut self) -> Result<(), Error> {
+        dwt_watchpoint::wipe(&mut *self.memory, &mut self.state.watchpoints)
     }
 
-    fn program_counter(&self) -> &'static CoreRegister {
-        &PC
+    fn matched_hw_watchpoints(&self) -> Vec<u64> {
+        self.state.watchpoints.matched()
     }
 
-    fn frame_pointer(&self) -> &'static CoreRegister {
-        &FP
+    fn turn_off_hw_watchpoints(&mut self) -> bool {
+        dwt_watchpoint::turn_off(&mut *self.memory, &self.state.watchpoints)
     }
 
-    fn stack_pointer(&self) -> &'static CoreRegister {
-        &SP
-    }
-
-    fn return_address(&self) -> &'static CoreRegister {
-        &RA
+    fn write_back_hw_watchpoints(&mut self) {
+        dwt_watchpoint::write_back(&mut *self.memory, &mut self.state.watchpoints)
     }
 
     fn hw_breakpoints_enabled(&self) -> bool {
         self.state.hw_breakpoints_enabled
-    }
-
-    fn architecture(&self) -> Architecture {
-        Architecture::Arm
-    }
-
-    fn core_type(&self) -> CoreType {
-        CoreType::Armv6m
-    }
-
-    fn instruction_set(&mut self) -> Result<InstructionSet, Error> {
-        Ok(InstructionSet::Thumb2)
-    }
-
-    fn fpu_support(&mut self) -> Result<bool, Error> {
-        Ok(false)
-    }
-
-    fn floating_point_register_count(&mut self) -> Result<usize, Error> {
-        Ok(0)
     }
 
     #[tracing::instrument(skip(self))]
@@ -970,12 +1067,13 @@ impl CoreInterface for Armv6m<'_> {
 
     #[tracing::instrument(skip(self))]
     fn enable_vector_catch(&mut self, condition: VectorCatchCondition) -> Result<(), Error> {
-        enable_halting_debug(&mut *self.memory)?;
-        set_vector_catch(&mut *self.memory, condition, true)
+        self.state
+            .enable_vector_catch(&mut *self.memory, &mut self.common.status, condition, false)
     }
 
     fn disable_vector_catch(&mut self, condition: VectorCatchCondition) -> Result<(), Error> {
-        set_vector_catch(&mut *self.memory, condition, false)
+        self.state
+            .disable_vector_catch(&mut *self.memory, condition, false)
     }
 }
 
@@ -997,68 +1095,119 @@ mod tests {
     use crate::Core;
     #[cfg(feature = "builtin-targets")]
     use crate::architecture::arm::core::dwt_watchpoint::test_support::{
-        DWT_CTRL, TWO_COMPARATORS, builtin_target, function,
+        TWO_COMPARATORS, builtin_target,
     };
     use crate::architecture::arm::{
-        core::dwt_watchpoint::test_support::{ADDRESS, DEMCR, expect_set},
+        core::dwt_watchpoint::test_support::{
+            ADDRESS, DEMCR, DWT_CTRL, WORD, expect_set, function,
+        },
         core::mock::MockProbe,
         sequences::DefaultArmSequence,
     };
+
+    #[test]
+    fn a_status_read_restores_the_catches_after_a_debug_reset() {
+        const C_DEBUGEN: u32 = 1 << 0;
+        const VC_HARDERR: u32 = 1 << 10;
+        let (dhcsr, demcr) = (Dhcsr::get_mmio_address(), Demcr::get_mmio_address());
+        let dfsr = Dfsr::get_mmio_address();
+
+        let mut state = CortexMState::new();
+
+        let mut common =
+            crate::core::CommonCoreState::for_test(CoreStatus::Halted(HaltReason::Request));
+        state.initialize();
+        state.vector_catches = VC_HARDERR;
+        state.hw_breakpoints_enabled = true;
+
+        let mut probe = MockProbe::new(0);
+        probe.expected_read(dhcsr, 0);
+        probe.expected_read(dfsr, 0);
+        probe.expected_read(demcr, 0);
+        probe.expected_write(demcr, VC_HARDERR);
+        probe.expected_read(dhcsr, 0);
+        probe.expected_write(dhcsr, (0xA05F << 16) | C_DEBUGEN);
+        // The catches are back, so the next read changes nothing.
+        probe.expected_read(dhcsr, C_DEBUGEN);
+
+        let sequence = DefaultArmSequence::create();
+        let mut core = Armv6m::new(Box::new(probe), &mut state, &mut common, sequence).unwrap();
+        assert_eq!(core.status().unwrap(), CoreStatus::Running);
+        assert!(!core.hw_breakpoints_enabled());
+        assert_eq!(core.status().unwrap(), CoreStatus::Running);
+    }
 
     // DEMCR.DWTENA, ARMv6-M ARM (DDI 0419E) C1.6.5
     const DWTENA: u32 = 1 << 24;
     #[cfg(feature = "builtin-targets")]
     const TARGET: &str = "STM32F072RB";
 
-    fn armv6m(probe: MockProbe, state: &mut CortexMState) -> Armv6m<'_> {
+    fn armv6m<'a>(
+        probe: MockProbe,
+        state: &'a mut CortexMState,
+        common: &'a mut CommonCoreState,
+    ) -> Armv6m<'a> {
         state.initialize();
-        Armv6m::new(Box::new(probe), state, DefaultArmSequence::create()).unwrap()
+        Armv6m::new(Box::new(probe), state, common, DefaultArmSequence::create()).unwrap()
     }
 
     #[cfg(feature = "builtin-targets")]
     #[test]
-    fn watchpoint_set_through_core_lists_then_sets_a_free_unit() {
+    fn watchpoint_set_through_core_takes_the_first_free_unit() {
         let mut probe = MockProbe::new(0);
         probe.expected_read(DEMCR, DWTENA);
         probe.expected_read(DWT_CTRL, TWO_COMPARATORS);
+        // Unit 0 reads free and is taken; unit 1 is not read
         probe.expected_read(function(0), 0);
-        probe.expected_read(function(1), 0);
-        probe.expected_read(DEMCR, DWTENA);
         expect_set(&mut probe, 0, ADDRESS, 0b0110);
         let mut state = CortexMState::new();
+        let mut common = CommonCoreState::new(0);
         let target = builtin_target(TARGET);
-        let mut core = Core::new(0, "main", &target, armv6m(probe, &mut state));
+        let mut core = Core::new(&target, armv6m(probe, &mut state, &mut common));
 
-        core.set_hw_watchpoint(ADDRESS.into(), WatchpointAccess::Write)
+        core.set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
             .unwrap();
     }
 
     #[cfg(feature = "builtin-targets")]
     #[test]
-    fn watchpoint_clear_all_through_core_sets_dwtena_and_disables_every_unit() {
+    fn watchpoint_clear_all_through_core_disables_only_its_own_units() {
         let mut probe = MockProbe::new(0);
         probe.expected_read(DEMCR, 0);
         probe.expected_write(DEMCR, DWTENA);
         probe.expected_read(DWT_CTRL, TWO_COMPARATORS);
-        probe.expected_write(function(0), 0);
+        // Unit 0 is someone else's, so unit 1 is taken
+        probe.expected_read(function(0), 0b0110);
+        probe.expected_read(function(1), 0);
+        expect_set(&mut probe, 1, ADDRESS, 0b0110);
+        // Only unit 1 is disabled
+        probe.expected_read(DEMCR, DWTENA);
         probe.expected_write(function(1), 0);
         let mut state = CortexMState::new();
+        let mut common = CommonCoreState::new(0);
         let target = builtin_target(TARGET);
-        let mut core = Core::new(0, "main", &target, armv6m(probe, &mut state));
+        let mut core = Core::new(&target, armv6m(probe, &mut state, &mut common));
+        core.set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
+            .unwrap();
 
         core.clear_all_hw_watchpoints().unwrap();
     }
 
     #[test]
     fn watchpoint_set_with_dwtena_clear_enables_the_dwt_first() {
+        // DWT_CTRL.NUMCOMP 1, ARMv6-M ARM C1.8.3
+        const ONE_COMPARATOR: u32 = 1 << 28;
         let mut probe = MockProbe::new(0);
         probe.expected_read(DEMCR, 0);
         probe.expected_write(DEMCR, DWTENA);
+        probe.expected_read(DWT_CTRL, ONE_COMPARATOR);
+        probe.expected_read(function(0), 0);
         expect_set(&mut probe, 0, ADDRESS, 0b0110);
         let mut state = CortexMState::new();
+        let mut common = CommonCoreState::new(0);
 
-        armv6m(probe, &mut state)
-            .set_hw_watchpoint(0, ADDRESS.into(), WatchpointAccess::Write)
+        armv6m(probe, &mut state, &mut common)
+            .set_hw_watchpoint(ADDRESS.into(), WORD, WatchpointAccess::Write)
             .unwrap();
     }
 
@@ -1070,7 +1219,7 @@ mod tests {
             (WatchpointAccess::ReadWrite, 0b0111),
         ] {
             assert_eq!(
-                watchpoint_registers(0x2000_0100, access).unwrap(),
+                dwt_watchpoint::watchpoint_registers(0x2000_0100, WORD, access),
                 (0x2000_0100, 2, function)
             );
         }

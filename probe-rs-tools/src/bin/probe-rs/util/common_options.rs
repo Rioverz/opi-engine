@@ -10,6 +10,7 @@ use probe_rs::{
     Permissions, Session, Target,
     config::{Registry, RegistryError, TargetSelector},
     flashing::{FileDownloadError, FlashError},
+    meta::ImageChipError,
     probe::{
         DebugProbeError, DebugProbeInfo, DebugProbeSelector, Probe, ProbeCreationError,
         WireProtocol,
@@ -140,7 +141,8 @@ pub struct ProbeOptions {
     #[arg(long, env = "PROBE_RS_PROTOCOL", help_heading = "PROBE CONFIGURATION")]
     pub protocol: Option<WireProtocol>,
 
-    /// Whether to cycle usb power before run.
+    /// Whether to cycle usb power before run. The attach then waits for the probe for at least
+    /// 10 seconds.
     #[arg(
         long,
         env = "PROBE_RS_CYCLE_POWER",
@@ -268,6 +270,11 @@ impl<'r> LoadedProbeOptions<'r> {
         }
 
         Ok(())
+    }
+
+    /// The registry, with the chip description of the options loaded.
+    pub(crate) fn registry(&self) -> &Registry {
+        self.1
     }
 
     /// Resolves a resultant target selector from passed [ProbeOptions].
@@ -576,12 +583,15 @@ pub enum OperationError {
     #[error("No connected probes were found.")]
     NoProbesFound,
 
-    #[error("Failed to open the ELF file '{path}' for flashing.")]
+    #[error("Failed to open the ELF file '{path}'.")]
     FailedToOpenElf {
         #[source]
         source: std::io::Error,
         path: PathBuf,
     },
+
+    #[error(transparent)]
+    ImageChip(#[from] ImageChipError),
 
     #[error("Failed to load the ELF data.")]
     FailedToLoadElfData(#[source] FileDownloadError),

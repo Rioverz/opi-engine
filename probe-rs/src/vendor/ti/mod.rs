@@ -103,13 +103,13 @@ impl Vendor for TexasInstruments {
         &self,
         registry: &Registry,
         interface: &mut dyn ArmDebugInterface,
-        chip_info: ArmChipInfo,
+        chip_info: &ArmChipInfo,
     ) -> Result<Option<String>, Error> {
         if chip_info.manufacturer != JEP_TI {
             return Ok(None);
         }
 
-        let cfg_ap = FullyQualifiedApAddress::v1_with_default_dp(CFG_AP);
+        let cfg_ap = FullyQualifiedApAddress::v1_with_dp(chip_info.access_port.dp(), CFG_AP);
         let Ok(device_id) = interface.read_raw_ap_register(&cfg_ap, CFG_AP_DEVICEID) else {
             return Ok(None);
         };
@@ -196,6 +196,10 @@ mod tests {
         assert_eq!(name(0x3bb4_102f, 0x3302_f000), None);
         // Unknown family.
         assert_eq!(name(0x0b9b_e02f, 0x3002_f000), None);
+
+        // CC1311R3: protocol 0xC, CC13 set. CC2641R3 has no target.
+        assert_eq!(name(0x0bb7_a02f, 0x0080_c000), Some("CC1311R3"));
+        assert_eq!(name(0x0bb7_a02f, 0x0000_9000), None);
     }
 
     #[test]
@@ -205,6 +209,20 @@ mod tests {
         // Read from a CC2755P10 LaunchPad.
         assert_eq!(cfg_ap_chip_name(&registry, 0x80e6_6301), Some("CC2755P10"));
         assert_eq!(cfg_ap_chip_name(&registry, 0x80e6_6302), None);
+
+        // For the cc274x_cc276x series
+        assert_eq!(
+            cfg_ap_chip_name(&registry, 0x8041_a2a5),
+            Some("CC2746R20Q1")
+        );
+        assert_eq!(
+            cfg_ap_chip_name(&registry, 0x803f_4dd8),
+            Some("CC2764R20Q1")
+        );
+        assert_eq!(
+            cfg_ap_chip_name(&registry, 0x805e_2e59),
+            Some("CC2766R20Q1")
+        );
 
         for family in registry.families() {
             for method in &family.chip_detection {

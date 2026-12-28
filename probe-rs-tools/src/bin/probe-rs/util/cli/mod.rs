@@ -5,8 +5,7 @@ use std::time::Duration;
 use std::{future::Future, path::Path, time::Instant};
 
 use anyhow::Context;
-use probe_rs::meta::ElfMetadata;
-use probe_rs::rtt::find_rtt_control_block_and_metadata_in_raw_file;
+use probe_rs::rtt::find_rtt_control_block_in_raw_file;
 use ratatui::crossterm::style::Stylize;
 
 use crate::rpc::Key;
@@ -32,10 +31,9 @@ use probe_rs_rpc::probe::{
     AttachRequest, AttachResult, DebugProbeEntry, DebugProbeSelector, SelectProbeResult,
 };
 use probe_rs_rpc::rtt_client::ScanRegion;
-use probe_rs_rpc::semihosting_options::SemihostingOptions;
 use probe_rs_rpc::stack_trace::StackTrace;
 use probe_rs_rpc::stack_trace::StackTraceFrame;
-use probe_rs_rpc_client::{RpcClient, SessionInterface};
+use probe_rs_rpc_client::{HostFiles, RpcClient, SemihostingOptions, SessionInterface};
 use probe_rs_zephyr::log::Database as ZephyrLogDatabase;
 
 pub(crate) mod format;
@@ -47,36 +45,22 @@ pub use monitor::{FirmwareExited, monitor};
 pub use output::{DecoderSettings, TargetOutput, rtt_client};
 pub use test::test;
 
+/// Attaches to the target. With `image`, the server picks the target chip from the image when it
+/// detects none, and fails if the image is built for a different chip.
 pub async fn attach_probe(
     client: &RpcClient,
-    mut probe_options: ProbeOptions,
-    elf_meta: Option<ElfMetadata>,
+    probe_options: ProbeOptions,
+    image: Option<&Path>,
     resume_target: bool,
 ) -> anyhow::Result<SessionInterface> {
-    let elf_meta = elf_meta.unwrap_or_default();
-    probe_options.chip = select_chip(elf_meta.chip, probe_options.chip)?;
-
-    let request = attach_request(client, probe_options, resume_target).await?;
+    let mut request = attach_request(client, probe_options, resume_target).await?;
+    if let Some(image) = image {
+        request.image = Some(client.upload_file(image).await?);
+    }
     let result = with_slow_attach_feedback(client.attach_probe(request)).await?;
     let session = attach_outcome(client, result).await?;
 
     Ok(SessionInterface::new(client.clone(), session))
-}
-
-/// Returns the chip to attach to. Fails if the ELF file and the probe options name different
-/// chips.
-fn select_chip(
-    elf_chip: Option<String>,
-    probe_chip: Option<String>,
-) -> anyhow::Result<Option<String>> {
-    match (elf_chip, probe_chip) {
-        (Some(elf_chip), Some(probe_chip))
-            if elf_chip.to_lowercase() != probe_chip.to_lowercase() =>
-        {
-            anyhow::bail!("elf_chip does not match probe_chip")
-        }
-        (elf_chip, probe_chip) => Ok(probe_chip.or(elf_chip)),
-    }
 }
 
 /// Returns the success value of `result`, or the failure as an error.
@@ -139,6 +123,7 @@ pub async fn attach_request(
         }
     };
 
+    let mut wait_for_probe = probe_options.attach_timeout;
     if probe_options.cycle_power {
         power_reset(
             from_wire_debug_probe_selector(probe.selector()),
@@ -149,17 +134,20 @@ pub async fn attach_request(
         if let probe_rs_rpc::probe::ProbeTransport::Usb(usb) = &mut probe.transport {
             usb.usb_location = None;
         }
+        // The probe is gone until it enumerates again and udev gives access to it.
+        wait_for_probe = wait_for_probe.max(Some(Duration::from_secs(10)));
     }
 
     Ok(AttachRequest {
         chip: probe_options.chip,
+        image: None,
         protocol: probe_options.protocol.map(to_wire_protocol),
         probe,
         speed: probe_options.speed,
         connect_under_reset: probe_options.connect_under_reset,
         allow_erase_all: probe_options.allow_erase_all,
         resume_target,
-        wait_for_probe: probe_options.attach_timeout,
+        wait_for_probe,
         target_serial: probe_options.target_serial,
     })
 }
@@ -318,7 +306,7 @@ pub struct TargetAttachFailed {
     pub connect_under_reset: bool,
 }
 
-pub(crate) fn parse_semihosting_options(arg: &[String]) -> anyhow::Result<SemihostingOptions> {
+pub(crate) fn parse_semihosting_options(arg: &[String]) -> anyhow::Result<Option<HostFiles>> {
     let mut options = SemihostingOptions::new();
     for component in arg {
         let parts: Vec<&str> = component.splitn(2, "=").collect();
@@ -344,9 +332,13 @@ pub(crate) fn parse_semihosting_options(arg: &[String]) -> anyhow::Result<Semiho
             _ => unreachable!("splitn produces at most 2 items."),
         }
     }
+    if options.mappings().is_empty() {
+        return Ok(None);
+    }
     // Report a bad mapping at the start, and not when the target uses it.
-    crate::rpc::utils::semihosting_mappings::Mappings::new(&options)?.check_roots()?;
-    Ok(options)
+    let host_files = HostFiles::new(&options)?;
+    host_files.check_roots()?;
+    Ok(Some(host_files))
 }
 
 #[derive(Default)]
@@ -356,17 +348,15 @@ pub struct FileMetadata {
     pub scan_regions: Option<ScanRegion>,
 }
 
-pub async fn parse_metadata(path: &Path) -> anyhow::Result<(FileMetadata, Option<ElfMetadata>)> {
+pub async fn parse_metadata(path: &Path) -> anyhow::Result<FileMetadata> {
     let elf = tokio::fs::read(path)
         .await
         .with_context(|| format!("Failed to read firmware from {}", path.display()))?;
 
-    let mut elf_meta = None;
     let mut scan_regions = None;
     let mut load_defmt_data = false;
 
-    if let Ok((rtt_block, meta)) = find_rtt_control_block_and_metadata_in_raw_file(&elf) {
-        elf_meta = Some(meta);
+    if let Ok(rtt_block) = find_rtt_control_block_in_raw_file(&elf) {
         match rtt_block {
             Some(addr) => {
                 scan_regions = Some(ScanRegion::Exact(addr));
@@ -390,14 +380,11 @@ pub async fn parse_metadata(path: &Path) -> anyhow::Result<(FileMetadata, Option
         }
     };
 
-    Ok((
-        FileMetadata {
-            defmt_data,
-            zephyr_log_dictionary,
-            scan_regions,
-        },
-        elf_meta,
-    ))
+    Ok(FileMetadata {
+        defmt_data,
+        zephyr_log_dictionary,
+        scan_regions,
+    })
 }
 
 pub async fn flash(

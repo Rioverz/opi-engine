@@ -5,10 +5,10 @@ use crate::{
         SwoConfig,
         ap::{self, AccessPortType},
         dp::{
-            Ctrl, DPIDR, DebugPortId, DebugPortVersion, DpAccess, DpAddress, DpRegisterAddress,
-            Select1, SelectV1, SelectV3,
+            Ctrl, DPIDR, DebugPortId, DebugPortVersion, DpAccess, DpAddress, DpRegister,
+            DpRegisterAddress, Select1, SelectV1, SelectV3,
         },
-        memory::{ADIMemoryInterface, ArmMemoryInterface, Component},
+        memory::{ADIMemoryInterface, ArmMemoryInterface, romtable::ComponentInformationReader},
         sequences::ArmDebugSequence,
         traits::DebugPortWire,
     },
@@ -135,14 +135,42 @@ pub fn read_chip_info_from_rom_table(
     for ap in probe.access_ports(dp)? {
         if let Ok(mut memory) = probe.memory_interface(&ap) {
             let base_address = memory.base_address()?;
-            let component = Component::try_parse(&mut *memory, base_address)?;
 
-            if let Component::Class1RomTable(component_id, _) = component
-                && let Some(jep106) = component_id.peripheral_id().jep106()
+            // Some devices reset in a loop while their boot ROM finds no application to start,
+            // and reads during a reset, which lasts a few milliseconds, return 0. Only trust a
+            // component ID that reads the same twice, some time apart.
+            let mut read_id = || {
+                ComponentInformationReader::new(base_address, &mut *memory)
+                    .read_all()
+                    .inspect_err(|_| {
+                        tracing::error!(
+                            "\tFailed to read component information at {base_address:#x}."
+                        )
+                    })
+                    .ok()
+            };
+            let mut id = read_id();
+            for attempt in 1..=10 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                let again = read_id();
+                if again == id {
+                    break;
+                }
+                tracing::debug!(
+                    "The component at {base_address:#010x} changed while reading it, attempt \
+                     {attempt}"
+                );
+                id = again;
+            }
+
+            if let Some(id) = id
+                && id.is_rom_table()
+                && let Some(jep106) = id.peripheral_id().jep106()
             {
                 return Ok(Some(ArmChipInfo {
                     manufacturer: jep106,
-                    part: component_id.peripheral_id().part(),
+                    part: id.peripheral_id().part(),
+                    access_port: ap,
                 }));
             }
         }
@@ -256,6 +284,9 @@ pub(crate) trait DapTransport: Send + Debug {
     fn ap_batch(&mut self) -> Option<&mut dyn ApBatch> {
         None
     }
+
+    /// Sets the version of the selected DP, `None` until DPIDR is read.
+    fn set_debug_port_version(&mut self, _version: Option<DebugPortVersion>) {}
 }
 
 /// Runs a mix of AP reads and writes as one batch.
@@ -399,15 +430,20 @@ impl ApBatch for SwdTransport {
 struct JtagTransport {
     probe: Box<dyn JtagChainAccess>,
     settings: SwdSettings,
+    dp_version: Option<DebugPortVersion>,
 }
 
 impl JtagTransport {
     fn with_chain<R>(
         &mut self,
-        f: impl FnOnce(&mut JtagChain<'_>, &SwdSettings) -> Result<R, ArmError>,
+        f: impl FnOnce(
+            &mut JtagChain<'_>,
+            &SwdSettings,
+            Option<DebugPortVersion>,
+        ) -> Result<R, ArmError>,
     ) -> Result<R, ArmError> {
         let mut chain = JtagChain::new(self.probe.as_mut());
-        f(&mut chain, &self.settings)
+        f(&mut chain, &self.settings, self.dp_version)
     }
 }
 
@@ -432,25 +468,38 @@ impl DapTransport for JtagTransport {
         Box::new(JtagDebugPortWire {
             probe: self.probe.as_mut(),
             settings: self.settings.clone(),
+            dp_version: self.dp_version,
         })
     }
 
     fn read(&mut self, register: RegisterAddress) -> Result<u32, ArmError> {
-        self.with_chain(|chain, settings| jtag_read_register(chain, register, settings))
+        self.with_chain(|chain, settings, dp_version| {
+            jtag_read_register(chain, register, settings, dp_version)
+        })
     }
 
     fn write(&mut self, register: RegisterAddress, value: u32) -> Result<(), ArmError> {
-        self.with_chain(|chain, settings| jtag_write_register(chain, register, value, settings))
+        self.with_chain(|chain, settings, dp_version| {
+            jtag_write_register(chain, register, value, settings, dp_version)
+        })
     }
 
     fn read_ap_repeated(&mut self, address: u8, values: &mut [u32]) -> Result<(), ArmError> {
         let register = RegisterAddress::ApRegister(address);
-        self.with_chain(|chain, settings| jtag_read_block(chain, register, values, settings))
+        self.with_chain(|chain, settings, dp_version| {
+            jtag_read_block(chain, register, values, settings, dp_version)
+        })
     }
 
     fn write_ap_repeated(&mut self, address: u8, values: &[u32]) -> Result<(), ArmError> {
         let register = RegisterAddress::ApRegister(address);
-        self.with_chain(|chain, settings| jtag_write_block(chain, register, values, settings))
+        self.with_chain(|chain, settings, dp_version| {
+            jtag_write_block(chain, register, values, settings, dp_version)
+        })
+    }
+
+    fn set_debug_port_version(&mut self, version: Option<DebugPortVersion>) {
+        self.dp_version = version;
     }
 }
 
@@ -557,6 +606,7 @@ impl DebugPortWire for SwdDebugPortWire<'_> {
 struct JtagDebugPortWire<'a> {
     probe: &'a mut dyn JtagChainAccess,
     settings: SwdSettings,
+    dp_version: Option<DebugPortVersion>,
 }
 
 impl JtagDebugPortWire<'_> {
@@ -642,14 +692,14 @@ impl DebugPortWire for JtagDebugPortWire<'_> {
         let register = dp_wire_register(port, addr);
         let settings = self.settings.clone();
         let mut chain = JtagChain::new(self.probe);
-        jtag_read_register(&mut chain, register, &settings)
+        jtag_read_register(&mut chain, register, &settings, self.dp_version)
     }
 
     fn raw_write_register(&mut self, port: Port, addr: u8, value: u32) -> Result<(), ArmError> {
         let register = dp_wire_register(port, addr);
         let settings = self.settings.clone();
         let mut chain = JtagChain::new(self.probe);
-        jtag_write_register(&mut chain, register, value, &settings)
+        jtag_write_register(&mut chain, register, value, &settings, self.dp_version)
     }
 
     fn try_jtag_chain(&mut self) -> Option<JtagChain<'_>> {
@@ -682,6 +732,7 @@ pub(crate) fn probe_debug_port_wire<R>(
         let mut wire = JtagDebugPortWire {
             probe: jtag,
             settings,
+            dp_version: None,
         };
         return f(&mut wire);
     }
@@ -696,6 +747,7 @@ pub(crate) fn probe_debug_port_wire<R>(
         let mut wire = JtagDebugPortWire {
             probe: jtag,
             settings,
+            dp_version: None,
         };
         return f(&mut wire);
     }
@@ -1041,7 +1093,11 @@ impl ArmCommunicationInterface {
         use_overrun_detect: bool,
     ) -> Box<dyn ArmDebugInterface> {
         Self::create(
-            Box::new(JtagTransport { probe, settings }),
+            Box::new(JtagTransport {
+                probe,
+                settings,
+                dp_version: None,
+            }),
             sequence,
             use_overrun_detect,
         )
@@ -1077,6 +1133,9 @@ impl ArmCommunicationInterface {
             // If the switch fails, the wire does not select any known DP.
             let previous_dp = self.current_dp.take();
 
+            let version = self.dps.get(&dp).map(|state| state.debug_port_version);
+            self.transport().set_debug_port_version(version);
+
             self.with_debug_port_wire(|wire| {
                 wire.raw_flush()?;
 
@@ -1101,6 +1160,7 @@ impl ArmCommunicationInterface {
             let sequence = self.sequence.clone();
 
             entry.insert(DpState::new());
+            self.transport().set_debug_port_version(None);
 
             self.forget_memory_aps();
             let start_span = tracing::debug_span!("debug_port_start").entered();
@@ -1111,10 +1171,15 @@ impl ArmCommunicationInterface {
             // For "bit-banging" probes, such as JLink or FTDI, we rely on it for good, stable communication.
             // This is required as the default sequence (and most special implementations) does not do this.
             let mut ctrl_reg: Ctrl = self.read_dp_register(dp)?;
-            if ctrl_reg.orun_detect() != self.use_overrun_detect {
-                tracing::debug!("Setting orun_detect: {}", self.use_overrun_detect);
+            // ERRMODE (DPv3 only) clears STICKYERR on a FAULT, which JTAG finds through STICKYERR.
+            if ctrl_reg.orun_detect() != self.use_overrun_detect || ctrl_reg.errmode() {
+                tracing::debug!(
+                    "Setting orun_detect to {} and ERRMODE to 0",
+                    self.use_overrun_detect
+                );
                 // only write if there’s a need for it.
                 ctrl_reg.set_orun_detect(self.use_overrun_detect);
+                ctrl_reg.set_errmode(false);
                 self.write_dp_register(dp, ctrl_reg)?;
             }
 
@@ -1124,6 +1189,7 @@ impl ArmCommunicationInterface {
                 idr.version,
                 idr.min_dp_support
             );
+            self.transport().set_debug_port_version(Some(idr.version));
 
             let state = self
                 .dps
@@ -1343,8 +1409,20 @@ impl DapAccess for ArmCommunicationInterface {
         &mut self,
         dp: DpAddress,
         address: DpRegisterAddress,
-        value: u32,
+        mut value: u32,
     ) -> Result<(), ArmError> {
+        // Bit-banging probes clock a data phase after a WAIT, which is only legal with overrun
+        // detection on. A debug sequence can reach an AP inside `debug_port_start`, before
+        // `select_dp` sets the bit, so every CTRL/STAT write keeps it set.
+        if self.use_overrun_detect
+            && address.address == Ctrl::ADDRESS.address
+            && address.bank.unwrap_or(0) == 0
+        {
+            let mut ctrl = Ctrl(value);
+            ctrl.set_orun_detect(true);
+            value = ctrl.0;
+        }
+
         self.select_dp_and_dp_bank(dp, &address)?;
         let result = self
             .transport()
@@ -1508,7 +1586,7 @@ impl DapAccess for ArmCommunicationInterface {
 /// Information about the chip target we are currently attached to.
 /// This can be used for discovery, tho, for now it does not work optimally,
 /// as some manufacturers (e.g. ST Microelectronics) violate the spec and thus need special discovery procedures.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ArmChipInfo {
     /// The JEP106 code of the manufacturer of this chip target.
     pub manufacturer: JEP106Code,
@@ -1517,6 +1595,8 @@ pub struct ArmChipInfo {
     ///
     /// Consider this not unique when working with targets!
     pub part: u16,
+    /// The access port whose ROM table identified the chip.
+    pub access_port: FullyQualifiedApAddress,
 }
 
 impl std::fmt::Display for ArmChipInfo {
@@ -1674,30 +1754,36 @@ mod tests {
 
     #[test]
     fn swd_dp_write_writes_select_for_bank_switch() {
-        let mut probe = MockSwdProbe::new();
-        prepare_swd_probe(&mut probe);
-        let (mut interface, operations) = swd_interface(probe);
-        finish_attach(&mut interface, &operations);
+        // Overrun detection must leave the other registers at this address, such as DLCR and
+        // SELECT1, as written: bit 0 means something else there.
+        for use_overrun_detect in [false, true] {
+            let mut probe = MockSwdProbe::new();
+            prepare_swd_probe(&mut probe);
+            let (mut interface, operations, _) =
+                swd_interface_with_overrun(probe, use_overrun_detect);
+            finish_attach(&mut interface, &operations);
 
-        interface
-            .write_raw_dp_register(
-                DpAddress::Default,
-                DpRegisterAddress {
-                    address: DP_CTRL_ADDR,
-                    bank: Some(1),
-                },
-                0x1234,
-            )
-            .expect("write should succeed");
+            interface
+                .write_raw_dp_register(
+                    DpAddress::Default,
+                    DpRegisterAddress {
+                        address: DP_CTRL_ADDR,
+                        bank: Some(1),
+                    },
+                    0x1234,
+                )
+                .expect("write should succeed");
 
-        let ops = operations.lock().unwrap();
-        assert_eq!(
-            write_ops(&ops),
-            vec![
-                (Port::Dp, DP_SELECT_ADDR, 1),
-                (Port::Dp, DP_CTRL_ADDR, 0x1234),
-            ]
-        );
+            let ops = operations.lock().unwrap();
+            assert_eq!(
+                write_ops(&ops),
+                vec![
+                    (Port::Dp, DP_SELECT_ADDR, 1),
+                    (Port::Dp, DP_CTRL_ADDR, 0x1234),
+                ],
+                "use_overrun_detect: {use_overrun_detect}"
+            );
+        }
     }
 
     #[test]
@@ -2104,6 +2190,7 @@ mod tests {
         let mut wire = JtagDebugPortWire {
             probe: &mut probe,
             settings: SwdSettings::default(),
+            dp_version: None,
         };
 
         let switch = BitSequence::from_u64(16, 0xE73C);
@@ -2138,6 +2225,7 @@ mod tests {
             JtagDebugPortWire {
                 probe: &mut probe,
                 settings: SwdSettings::default(),
+                dp_version: None,
             }
             .swj_sequence(&BitSequence::from_u64(len, bits))
             .unwrap();
@@ -2169,6 +2257,7 @@ mod tests {
                     let result = JtagDebugPortWire {
                         probe: &mut probe,
                         settings: SwdSettings::default(),
+                        dp_version: None,
                     }
                     .jtag_sequence(tms, &tdi);
 
@@ -2256,6 +2345,43 @@ mod tests {
                     && (op.data & 1) == 1
             }),
             "expected overrun detect to be enabled in CTRL/STAT"
+        );
+    }
+
+    #[test]
+    fn swd_power_up_request_sets_orun_detect() {
+        // A debug sequence may access an AP right after powering up, so detection has to be on
+        // from the power-up write rather than from the check after `debug_port_start`.
+        let mut probe = MockSwdProbe::new();
+        push_attach_responses(&mut probe);
+        probe.set_read_sequence(
+            Port::Dp,
+            DP_CTRL_ADDR,
+            // Powered down when the port connects and when `debug_port_start` checks it.
+            std::iter::repeat_n(0, 2)
+                .chain(std::iter::repeat_n(0xA000_0000, 100))
+                .collect(),
+        );
+        let (mut interface, operations, _) = swd_interface_with_overrun(probe, true);
+
+        interface
+            .select_debug_port(DpAddress::Default)
+            .expect("select should succeed");
+
+        let ctrl_writes: Vec<u32> = operations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|op| {
+                op.port == Port::Dp && op.addr == DP_CTRL_ADDR && op.direction == Direction::Write
+            })
+            .map(|op| op.data)
+            .collect();
+        assert!(
+            ctrl_writes
+                .first()
+                .is_some_and(|&ctrl| Ctrl(ctrl).orun_detect()),
+            "expected overrun detect in the first CTRL/STAT write, got {ctrl_writes:x?}"
         );
     }
 }

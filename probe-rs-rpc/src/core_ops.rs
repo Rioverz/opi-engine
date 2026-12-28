@@ -4,6 +4,7 @@ use std::time::Duration;
 use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 
+use crate::memory::ReadRanges;
 use crate::{Key, RpcError, RpcResult, Session, rtt_config::DataFormat};
 
 /// Common request fields for addressing a single core.
@@ -12,6 +13,22 @@ pub struct CoreAccessRequest {
     pub sessid: Key<Session>,
     pub core: u32,
 }
+
+/// A range that the default core dump left out, and why.
+#[derive(Debug, Clone, Serialize, Deserialize, Schema)]
+pub struct WireSkippedRange {
+    pub range: Range<u64>,
+    pub reason: String,
+}
+
+/// A core dump with the default memory ranges, and the ranges that it left out.
+#[derive(Serialize, Deserialize, Schema)]
+pub struct WireDefaultCoreDump {
+    pub dump: WireCoreDump,
+    pub skipped: Vec<WireSkippedRange>,
+}
+
+pub type CoreDumpDefaultResponse = RpcResult<WireDefaultCoreDump>;
 
 /// Live core properties needed to select the matching static register file.
 #[derive(Debug, Serialize, Deserialize, Schema, Clone, Copy, PartialEq, Eq)]
@@ -129,11 +146,8 @@ pub enum WireBreakpointCause {
 /// * [`Self::ExitSuccess`] / [`Self::ExitError`] reproduce the user-visible
 ///   "Application has exited with …" message.
 /// * [`Self::GetCommandLine`] carries the target address of the command-line
-///   block so the client can reconstruct a real
-///   `probe_rs::semihosting::GetCommandLineRequest` (via
-///   `Buffer::from_block_at` in `probe_rs::semihosting::Buffer`)
-///   and drive the `write_command_line_to_target` handshake through the
-///   regular `probe_rs::CoreInterface` / memory RPCs.
+///   block. The `core/handle_semihosting` endpoint answers the request on the
+///   server, from the live core.
 ///
 /// Everything else is surfaced as [`Self::Other`]; the server still handles
 /// its target-memory interactions locally.
@@ -211,7 +225,7 @@ pub type StepResult = RpcResult<StepResponse>;
 pub struct CoreDumpRequest {
     pub sessid: Key<Session>,
     pub core: u32,
-    pub ranges: Vec<Range<u64>>,
+    pub ranges: ReadRanges,
 }
 
 /// Wire form of `probe_rs::CoreDump`. The client reconstructs a `CoreDump`

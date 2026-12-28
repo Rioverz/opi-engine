@@ -1,10 +1,10 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use linkme::distributed_slice;
 use probe_rs::{
-    Architecture, Core, CoreInterface, MemoryInterface, Session,
-    config::MemoryRegion,
+    Architecture, Core, MemoryInterface, Session,
+    config::{MemoryRegion, Registry},
     flashing::{DownloadOptions, FlashProgress, download_file_with_options, image_format},
 };
 
@@ -64,6 +64,11 @@ fn test_register_write(_definition: &DutDefinition, core: &mut Core) -> TestResu
                 "XPSR" => continue,
                 _ => (),
             }
+        }
+
+        let width = register.size_in_bits();
+        if width < 64 && test_value >> width != 0 {
+            test_value = 1;
         }
 
         // Write new value
@@ -243,6 +248,48 @@ fn test_memory_access(dut: &DutDefinition, core: &mut Core) -> TestResult {
     Ok(())
 }
 
+/// A failed memory access must not break the accesses after it.
+#[smoke_tester_macros::test(session)]
+fn test_access_after_memory_fault(dut: &DutDefinition, session: &mut Session) -> TestResult {
+    /// Distance from the end of the RAM to an unmapped address. RAM that the target description
+    /// leaves out can directly follow the last region.
+    const UNMAPPED_OFFSET: u64 = 0x100_0000;
+
+    if let Some(reason) = memory_access_skip_reason(dut) {
+        skip_test!(reason);
+    }
+
+    let mut core = session.core(0)?;
+    core.reset_and_halt(Duration::from_millis(500))?;
+
+    let ram = core
+        .memory_regions()
+        .filter_map(MemoryRegion::as_ram_region)
+        .map(|region| region.range.clone())
+        .max_by_key(|range| range.end)
+        .context("The chip has no RAM region")?;
+    let unmapped = ram.end + UNMAPPED_OFFSET;
+
+    let result = core.write_word_32(unmapped, 1).and_then(|()| core.flush());
+    let Err(error) = result else {
+        skip_test!(format!("A write to {unmapped:#010X} does not fail"));
+    };
+    println!("Write to {unmapped:#010X} failed as expected: {error:?}");
+    drop(core);
+
+    // Opening the core accesses its debug registers.
+    let mut core = session
+        .core(0)
+        .context("Failed to open the core after a memory fault")?;
+
+    test_write_read(
+        "after a memory fault",
+        &mut core,
+        ram.start,
+        &[0x12, 0x34, 0x56, 0x78],
+    )
+}
+
 #[smoke_tester_macros::test(core)]
 fn test_hw_breakpoints(_definition: &DutDefinition, core: &mut Core) -> TestResult {
     eprintln!("Testing HW breakpoints");
@@ -282,9 +329,9 @@ fn test_hw_breakpoints(_definition: &DutDefinition, core: &mut Core) -> TestResu
             .map(|i| initial_breakpoint_addr + 4 * i)
             .collect::<Vec<_>>();
 
-        // Test CoreInterface
+        // Test the methods that take a unit index
         for (i, address) in breakpoint_addresses.iter().enumerate() {
-            CoreInterface::set_hw_breakpoint(core, i, *address)?;
+            core.set_hw_breakpoint_unit(i, *address)?;
         }
 
         let breakpoints = core.hw_breakpoints()?;
@@ -297,7 +344,7 @@ fn test_hw_breakpoints(_definition: &DutDefinition, core: &mut Core) -> TestResu
         }
 
         // Now check that breakpoints can be overwritten.
-        CoreInterface::set_hw_breakpoint(core, 0, breakpoint_addresses[0] + 4)?;
+        core.set_hw_breakpoint_unit(0, breakpoint_addresses[0] + 4)?;
         let breakpoints = core.hw_breakpoints()?;
         assert_eq!(
             breakpoints[0],
@@ -307,7 +354,7 @@ fn test_hw_breakpoints(_definition: &DutDefinition, core: &mut Core) -> TestResu
 
         // Clear all breakpoints again
         for i in 0..num_breakpoints {
-            CoreInterface::clear_hw_breakpoint(core, i as usize)?;
+            core.clear_hw_breakpoint_unit(i as usize)?;
         }
 
         // Test inherent methods
@@ -357,7 +404,8 @@ pub fn test_flashing(dut_definition: &DutDefinition, session: &mut Session) -> T
     let format = image_format(session.target().default_format.as_deref().unwrap_or("elf")).unwrap();
     let loader = format.create_loader(None);
 
-    let result = download_file_with_options(session, test_binary, loader, options);
+    let registry = Registry::from_builtin_families();
+    let result = download_file_with_options(session, &registry, test_binary, loader, options);
 
     println!();
 

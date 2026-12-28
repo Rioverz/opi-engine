@@ -257,8 +257,10 @@ impl ProbeConfigs {
                 selector.serial_number.is_some(),
                 selector.interface.is_some(),
             ),
-            // A TCP entry names one probe, like an entry with a serial number.
-            DebugProbeSelector::Tcp(_) => (true, false),
+            // These entries name one probe, like an entry with a serial number.
+            DebugProbeSelector::Tcp(_)
+            | DebugProbeSelector::Unix(_)
+            | DebugProbeSelector::Device(_) => (true, false),
         });
 
         let mut resolved = ProbeConfig::default();
@@ -305,7 +307,7 @@ impl<L: ProbeLister> ConfiguredLister<L> {
                 && let DebugProbeSelector::Usb(usb) = &mut selector
                 && let ProbeTransport::Usb(info) = &list[index].transport
             {
-                usb.serial_number = info.serial_number.clone();
+                usb.serial_number = Some(info.serial_number.clone().unwrap_or_default());
             }
         }
         selector
@@ -410,7 +412,7 @@ mod tests {
     fn empty_serial_matches_probe_without_serial() {
         let configs = configs("[\"0403:6010:\"]\nspeed = 1000\n");
 
-        assert_eq!(configs.resolve(&probe("0403:6010")).speed, Some(1000));
+        assert_eq!(configs.resolve(&probe("0403:6010:")).speed, Some(1000));
         assert_eq!(configs.resolve(&probe("0403:6010:ABC")).speed, None);
     }
 

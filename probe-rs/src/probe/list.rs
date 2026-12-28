@@ -5,6 +5,7 @@ use crate::probe::{
 };
 
 use super::DRIVERS;
+use super::usb_util::DeviceSnapshot;
 
 /// Whether the current process can access a listed probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,6 +59,8 @@ fn same_device(a: &DebugProbeInfo, b: &DebugProbeInfo) -> bool {
                 }
         }
         (ProbeTransport::Tcp(a), ProbeTransport::Tcp(b)) => a == b,
+        (ProbeTransport::Unix(a), ProbeTransport::Unix(b)) => a == b,
+        (ProbeTransport::Device(a), ProbeTransport::Device(b)) => a == b,
         _ => false,
     }
 }
@@ -196,6 +199,7 @@ impl ProbeLister for AllProbesLister {
     fn open(&self, selector: &DebugProbeSelector) -> Result<Probe, DebugProbeError> {
         let mut open_error = None;
         let mut fallback_error = ProbeCreationError::NotFound;
+        let _snapshot = DeviceSnapshot::take();
 
         for probe_ctor in DRIVERS.read().iter() {
             match probe_ctor.open(selector) {
@@ -213,6 +217,7 @@ impl ProbeLister for AllProbesLister {
 
     fn list_with_access(&self, selector: Option<&DebugProbeSelector>) -> Vec<ProbeListItem> {
         let mut list = vec![];
+        let _snapshot = DeviceSnapshot::take();
 
         for driver in DRIVERS.read().iter() {
             list.extend(driver.list_probes_filtered(selector));
@@ -266,8 +271,44 @@ mod linux {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProbeListItem, default_probe_index, group_by_device};
+    use std::{io::ErrorKind, net::TcpListener};
+
+    use super::{
+        AllProbesLister, ProbeListItem, ProbeLister, default_probe_index, group_by_device,
+    };
     use crate::probe::{DebugProbeInfo, ProbeTransport, fake_probe::FakeProbeFactory};
+
+    #[test]
+    fn a_serial_number_never_names_an_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        for prefix in [
+            "0000:0000:",
+            "0000:0001:",
+            "1d50:6018:",
+            "20b7:9db1:tcp:",
+            "0483:3748:tcp:",
+        ] {
+            let selector = format!("{prefix}{address}").parse().unwrap();
+
+            assert!(AllProbesLister::new().open(&selector).is_err());
+            let connection = listener.accept().map_err(|error| error.kind());
+            assert!(
+                matches!(connection, Err(ErrorKind::WouldBlock)),
+                "{selector} connected"
+            );
+
+            let listed = AllProbesLister::new().list(Some(&selector));
+            assert!(
+                listed
+                    .iter()
+                    .all(|probe| matches!(probe.transport, ProbeTransport::Usb(_))),
+                "{selector} listed {listed:?}"
+            );
+        }
+    }
 
     fn probe(serial: Option<&str>, interface: Option<u8>) -> DebugProbeInfo {
         let serial = serial.map(str::to_string);

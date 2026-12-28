@@ -2,13 +2,16 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use postcard_rpc::{header::VarHeader, server::Sender};
+use probe_rs::config::TargetSelector;
+use probe_rs::meta::ImageChip;
 use probe_rs::probe::{
     DebugProbeSelector, Probe,
     list::{Lister, default_probe_index},
 };
+use probe_rs_rpc::file::ServerPath;
 use probe_rs_rpc::probe::{
-    AttachRequest, AttachResult, DebugProbeEntry, ListProbesResponse, ProbeTransport,
-    SelectProbeRequest, SelectProbeResponse, SelectProbeResult, WireProtocol,
+    AttachRequest, AttachResult, DebugProbeEntry, ListProbesResponse, SelectProbeRequest,
+    SelectProbeResponse, SelectProbeResult, WireProtocol,
 };
 
 use crate::rpc::SharedTargetSerial;
@@ -38,17 +41,6 @@ pub async fn select_probe(
 ) -> SelectProbeResponse {
     let lister = ctx.lister();
 
-    // Capture the requested interface before consuming the selector.
-    // Some probe types (e.g. FTDI multi-channel) list one entry per USB device
-    // without per-channel DebugProbeInfo entries; the channel is resolved at
-    // open() time via the selector. We must propagate the interface from the
-    // original selector into the returned DebugProbeEntry so that the subsequent
-    // attach() call opens the correct channel.
-    let requested_interface = request.probe.as_ref().and_then(|selector| match selector {
-        probe_rs_rpc::probe::DebugProbeSelector::Usb(selector) => selector.interface,
-        probe_rs_rpc::probe::DebugProbeSelector::Tcp(_) => None,
-    });
-
     let mut list = lister.list_with_access(
         request
             .probe
@@ -57,25 +49,14 @@ pub async fn select_probe(
             .as_ref(),
     );
 
-    // If the probe entry does not carry an interface (common for FTDI probes)
-    // but the caller requested one, copy it from the original selector.
-    let with_interface = |mut entry: DebugProbeEntry| {
-        if let ProbeTransport::Usb(usb) = &mut entry.transport
-            && usb.interface.is_none()
-        {
-            usb.interface = requested_interface;
-        }
-        entry
-    };
-
     match default_probe_index(list.iter().map(|item| &item.info)) {
-        Some(index) => Ok(SelectProbeResult::Success(with_interface(
+        Some(index) => Ok(SelectProbeResult::Success(
             convert::to_wire_debug_probe_entry(list.swap_remove(index)),
-        ))),
+        )),
         None if list.is_empty() => Err(OperationError::NoProbesFound.into()),
         None => Ok(SelectProbeResult::MultipleProbes(
             list.into_iter()
-                .map(|e| with_interface(convert::to_wire_debug_probe_entry(e)))
+                .map(convert::to_wire_debug_probe_entry)
                 .collect(),
         )),
     }
@@ -94,6 +75,10 @@ pub async fn attach(
 
 async fn attach_impl(ctx: RpcSpawnContext, request: AttachRequest) -> RpcResult<AttachResult> {
     let probe_options = ProbeOptions::from(&request);
+    let image_chip = match &request.image {
+        Some(path) => read_image_chip(&ctx, path).await?,
+        None => None,
+    };
     let selector = convert::from_wire_debug_probe_selector(request.probe.selector());
     // The serial settings of this machine apply, if the client asks for the port.
     let serial_config = request
@@ -111,6 +96,7 @@ async fn attach_impl(ctx: RpcSpawnContext, request: AttachRequest) -> RpcResult<
             attach_once(
                 ctx.clone(),
                 probe_options.clone(),
+                image_chip.as_ref(),
                 selector.clone(),
                 request.resume_target,
                 serial_config.as_ref(),
@@ -248,6 +234,7 @@ pub(super) fn open_probe(
 fn attach_once(
     ctx: RpcSpawnContext,
     probe_options: ProbeOptions,
+    image_chip: Option<&ImageChip>,
     selector: DebugProbeSelector,
     resume_target: bool,
     serial_config: Option<&SerialConfig>,
@@ -258,7 +245,18 @@ fn attach_once(
     let lister = ctx.lister();
     let mut registry = ctx.registry_blocking();
     let loaded = probe_options.load(&mut registry)?;
+    // Detection comes first, and the image chip is the fallback.
     let target = loaded.get_target_selector()?;
+    let target = match (target, image_chip) {
+        (TargetSelector::Auto, Some(chip)) => TargetSelector::AutoOr(chip.name.clone()),
+        (TargetSelector::Specified(target), Some(chip)) => {
+            // Attach can change the chip, for example erase it to unlock it, so check first.
+            chip.check_target(&target, loaded.registry())
+                .map_err(OperationError::from)?;
+            TargetSelector::Specified(target)
+        }
+        (target, _) => target,
+    };
 
     let mut probe = match open_probe(&lister, &loaded, &selector) {
         Ok(probe) => probe,
@@ -276,6 +274,19 @@ fn attach_once(
     }
 
     Ok(Ok(Box::new(session)))
+}
+
+/// Reads the chip that the image at `path` is built for. Returns `None` if the image names no
+/// chip that the registry can use.
+async fn read_image_chip(ctx: &RpcSpawnContext, path: &ServerPath) -> RpcResult<Option<ImageChip>> {
+    let path = path.checked(ctx)?;
+    let image = tokio::fs::read(path)
+        .await
+        .map_err(|source| OperationError::FailedToOpenElf {
+            source,
+            path: path.to_path_buf(),
+        })?;
+    Ok(ImageChip::from_image(&image, &*ctx.registry().await))
 }
 
 /// Takes the serial port to the target and opens it. Errors are not fatal for attach.
@@ -309,8 +320,9 @@ mod tests {
     const TEST_CHIP_NAME: &str = "nRF52833_xxAA";
 
     fn program_binary() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../probe-rs-debug/tests/debug-unwind-tests/nRF52833_xxAA_full_unwind.elf")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+            "../probe-rs-debug/tests/debug-unwind-tests/nrf52833_nightly-2024-04-23/firmware.elf",
+        )
     }
 
     /// A busy probe that answers an attach to the test chip.
@@ -332,36 +344,71 @@ mod tests {
         lister: Arc<BusyLister>,
         wait_for_probe: Option<Duration>,
     ) -> Result<AttachResult, ClientError> {
-        let probe =
-            convert::to_wire_debug_probe_entry(ProbeListItem::accessible(lister.info.clone()));
+        let request = test_request(&lister, wait_for_probe);
+        send_attach(lister, HostFiles::Allow, request).await
+    }
 
+    /// An attach request for the test chip on the probe of `lister`.
+    fn test_request(lister: &BusyLister, wait_for_probe: Option<Duration>) -> AttachRequest {
+        AttachRequest {
+            chip: Some(TEST_CHIP_NAME.to_owned()),
+            image: None,
+            protocol: None,
+            probe: convert::to_wire_debug_probe_entry(ProbeListItem::accessible(
+                lister.info.clone(),
+            )),
+            speed: None,
+            connect_under_reset: false,
+            allow_erase_all: false,
+            resume_target: false,
+            wait_for_probe,
+            target_serial: false,
+        }
+    }
+
+    /// Sends `request` to a server that lists the probe of `lister`.
+    async fn send_attach(
+        lister: Arc<BusyLister>,
+        host_files: HostFiles,
+        request: AttachRequest,
+    ) -> Result<AttachResult, ClientError> {
         let (server, tx, rx) = RpcApp::create_server_with_lister(
             16,
             lister as Arc<dyn ProbeLister + Send + Sync>,
             Arc::new(ProbeBroker::new()),
-            HostFiles::Allow,
+            host_files,
         );
         let handle = tokio::spawn(async move { server.run().await });
         let client = RpcClient::new_local_from_wire(tx, rx);
 
-        let result = client
-            .attach_probe(AttachRequest {
-                chip: Some(TEST_CHIP_NAME.to_owned()),
-                protocol: None,
-                probe,
-                speed: None,
-                connect_under_reset: false,
-                allow_erase_all: false,
-                resume_target: false,
-                wait_for_probe,
-                target_serial: false,
-            })
-            .await;
+        let result = client.attach_probe(request).await;
 
         drop(client);
         _ = handle.await;
 
         result
+    }
+
+    #[tokio::test]
+    async fn remote_server_opens_no_image_that_the_client_did_not_upload() {
+        let lister = Arc::new(busy_lister(0));
+        let image_file = tempfile::NamedTempFile::new().unwrap();
+        let request = AttachRequest {
+            image: Some(ServerPath::new(image_file.path().display().to_string())),
+            ..test_request(&lister, None)
+        };
+
+        let result = send_attach(lister, HostFiles::Deny, request).await;
+
+        let Err(error) = result else {
+            panic!("the attach succeeded");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("opens only files that the client uploaded"),
+            "unexpected error: {error}"
+        );
     }
 
     #[tokio::test]
@@ -462,6 +509,7 @@ mod tests {
         let lister = Arc::new(busy_lister(usize::MAX));
         let request = AttachRequest {
             chip: Some(TEST_CHIP_NAME.to_owned()),
+            image: None,
             protocol: None,
             probe: convert::to_wire_debug_probe_entry(ProbeListItem::accessible(
                 lister.info.clone(),
@@ -532,6 +580,7 @@ mod tests {
 
         let request = AttachRequest {
             chip: Some(TEST_CHIP_NAME.to_owned()),
+            image: None,
             protocol: None,
             probe: convert::to_wire_debug_probe_entry(ProbeListItem::accessible(
                 lister.info.clone(),
@@ -588,6 +637,12 @@ pub(crate) mod convert {
             probe_rs::probe::ProbeTransport::Tcp(address) => {
                 probe_rs_rpc::probe::ProbeTransport::Tcp(to_wire_tcp_address(address))
             }
+            probe_rs::probe::ProbeTransport::Unix(address) => {
+                probe_rs_rpc::probe::ProbeTransport::Unix(to_wire_unix_address(address))
+            }
+            probe_rs::probe::ProbeTransport::Device(address) => {
+                probe_rs_rpc::probe::ProbeTransport::Device(to_wire_device_address(address))
+            }
         };
         DebugProbeEntry {
             probe_type,
@@ -641,6 +696,12 @@ pub(crate) mod convert {
             probe_rs::probe::DebugProbeSelector::Tcp(address) => {
                 probe_rs_rpc::probe::DebugProbeSelector::Tcp(to_wire_tcp_address(address))
             }
+            probe_rs::probe::DebugProbeSelector::Unix(address) => {
+                probe_rs_rpc::probe::DebugProbeSelector::Unix(to_wire_unix_address(address))
+            }
+            probe_rs::probe::DebugProbeSelector::Device(address) => {
+                probe_rs_rpc::probe::DebugProbeSelector::Device(to_wire_device_address(address))
+            }
         }
     }
 
@@ -653,6 +714,12 @@ pub(crate) mod convert {
             }
             probe_rs_rpc::probe::DebugProbeSelector::Tcp(address) => {
                 probe_rs::probe::DebugProbeSelector::Tcp(from_wire_tcp_address(address))
+            }
+            probe_rs_rpc::probe::DebugProbeSelector::Unix(address) => {
+                probe_rs::probe::DebugProbeSelector::Unix(from_wire_unix_address(address))
+            }
+            probe_rs_rpc::probe::DebugProbeSelector::Device(address) => {
+                probe_rs::probe::DebugProbeSelector::Device(from_wire_device_address(address))
             }
         }
     }
@@ -694,6 +761,42 @@ pub(crate) mod convert {
         address: probe_rs_rpc::probe::TcpAddress,
     ) -> probe_rs::probe::TcpAddress {
         probe_rs::probe::TcpAddress {
+            driver: address.driver,
+            address: address.address,
+        }
+    }
+
+    fn to_wire_unix_address(
+        address: probe_rs::probe::UnixAddress,
+    ) -> probe_rs_rpc::probe::UnixAddress {
+        probe_rs_rpc::probe::UnixAddress {
+            driver: address.driver,
+            path: address.path,
+        }
+    }
+
+    fn from_wire_unix_address(
+        address: probe_rs_rpc::probe::UnixAddress,
+    ) -> probe_rs::probe::UnixAddress {
+        probe_rs::probe::UnixAddress {
+            driver: address.driver,
+            path: address.path,
+        }
+    }
+
+    fn to_wire_device_address(
+        address: probe_rs::probe::DeviceAddress,
+    ) -> probe_rs_rpc::probe::DeviceAddress {
+        probe_rs_rpc::probe::DeviceAddress {
+            driver: address.driver,
+            address: address.address,
+        }
+    }
+
+    fn from_wire_device_address(
+        address: probe_rs_rpc::probe::DeviceAddress,
+    ) -> probe_rs::probe::DeviceAddress {
+        probe_rs::probe::DeviceAddress {
             driver: address.driver,
             address: address.address,
         }

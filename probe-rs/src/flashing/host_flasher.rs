@@ -9,7 +9,7 @@ use std::time::Instant;
 use probe_rs_target::{FlashProperties, NvmRegion, RawFlashAlgorithm, SectorDescription};
 
 use super::builder::FlashBuilder;
-use super::{FlashError, FlashLayout, FlashProgress};
+use super::{FlashError, FlashLayout, FlashProgress, TargetEffects};
 use crate::flashing::flasher::FlashData;
 use crate::flashing::host_sequence::DebugFlashSequence;
 use crate::memory::MemoryInterface;
@@ -82,6 +82,8 @@ pub struct HostSideFlasher {
     pub(super) flash_algorithm: RawFlashAlgorithm,
     /// Regions to program.
     pub(super) regions: Vec<HostLoadedRegion>,
+    /// What this flasher did to the target since the last `take_effects`.
+    effects: TargetEffects,
 }
 
 impl HostSideFlasher {
@@ -96,7 +98,13 @@ impl HostSideFlasher {
             core_index,
             flash_algorithm: raw_flash_algorithm,
             regions: Vec::new(),
+            effects: TargetEffects::default(),
         }
+    }
+
+    /// Returns what this flasher did to the target since the last call.
+    pub(super) fn take_effects(&mut self) -> TargetEffects {
+        std::mem::take(&mut self.effects)
     }
 
     /// Add a region to be programmed.
@@ -155,6 +163,8 @@ impl HostSideFlasher {
         self.run_with_flash(session, |this, session| {
             tracing::info!("Host-side: Running chip erase");
             progress.started_erasing();
+            this.effects.chip_erase(&this.flash_algorithm.name);
+            this.effects.erase_sequence_ran = true;
 
             let result =
                 this.flash_sequence
@@ -177,6 +187,14 @@ impl HostSideFlasher {
         session: &mut Session,
         f: impl FnOnce(&mut Self, &mut Session) -> Result<R, FlashError>,
     ) -> Result<R, FlashError> {
+        self.effects.host_sequence_ran = true;
+        let core = self.effects.core_mut(self.core_index);
+        core.ran_after_reset = true;
+        // The sequence may reset the device, in `finish_flash` too
+        core.unrecorded_reset_possible = true;
+        // Its setup may already change flash
+        core.flash_change_possible = true;
+
         // Allow the sequence to perform any required setup (e.g. enter a special
         // programming mode or release the probe for an external toolbox).
         self.flash_sequence
@@ -396,5 +414,132 @@ mod tests {
         assert_eq!(scoped.page_size, 32);
         assert_eq!(scoped.sectors[0].size, 0x1000);
         assert_eq!(scoped.sectors[0].address, 0);
+    }
+}
+
+// What a host-side flasher reports it did to the target, on the fake session
+#[cfg(all(test, feature = "builtin-targets"))]
+mod effects_tests {
+    use super::HostSideFlasher;
+    use crate::flashing::{DebugFlashSequence, FlashError, FlashProgress, TargetEffects};
+    use crate::probe::Probe;
+    use crate::probe::fake_probe::FakeProbe;
+    use crate::{Error, Permissions, Session};
+    use std::sync::Arc;
+
+    const CHIP: &str = "nrf51822_xxAC";
+    const CORE: usize = 0;
+
+    // Fails the steps a test picks
+    #[derive(Debug, Default)]
+    struct Sequence {
+        prepare_fails: bool,
+        erase_fails: bool,
+    }
+
+    impl DebugFlashSequence for Sequence {
+        fn prepare_flash(&self, _session: &mut Session) -> Result<(), Error> {
+            match self.prepare_fails {
+                true => Err(Error::Timeout),
+                false => Ok(()),
+            }
+        }
+
+        fn erase_all(&self, _session: &mut Session) -> Result<(), Error> {
+            match self.erase_fails {
+                true => Err(Error::Timeout),
+                false => Ok(()),
+            }
+        }
+
+        fn program(
+            &self,
+            _session: &mut Session,
+            _address: u64,
+            _data: &[u8],
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn setup(sequence: Sequence) -> (Session, HostSideFlasher, String) {
+        let (probe, _) = FakeProbe::with_mocked_core_observable();
+        let session = Probe::from_specific_probe(Box::new(probe))
+            .attach(CHIP, Permissions::default())
+            .expect("attach fake probe");
+        let algo = session.target().flash_algorithms[0].clone();
+        let name = algo.name.clone();
+        (
+            session,
+            HostSideFlasher::new(Arc::new(sequence), CORE, algo),
+            name,
+        )
+    }
+
+    // The sequence ran for its core, and only that core has an entry
+    fn assert_sequence_ran(effects: &TargetEffects) {
+        assert!(effects.host_sequence_ran, "{effects:?}");
+        assert_eq!(effects.cores.len(), 1, "{effects:?}");
+        let core = &effects.cores[0];
+        assert_eq!(core.core, CORE);
+        assert!(core.ran_after_reset, "{effects:?}");
+        assert!(core.unrecorded_reset_possible, "{effects:?}");
+        assert!(!core.reset, "{effects:?}");
+        assert!(!core.algorithm_loaded, "{effects:?}");
+        assert!(core.flash_change_possible, "{effects:?}");
+    }
+
+    #[test]
+    fn a_sequence_that_fails_to_prepare_is_reported_as_run() {
+        let (mut session, mut flasher, _) = setup(Sequence {
+            prepare_fails: true,
+            ..Default::default()
+        });
+        let mut reached = false;
+        let result = flasher.run_with_flash(&mut session, |_, _| {
+            reached = true;
+            Ok(())
+        });
+        assert!(matches!(result, Err(FlashError::Core(_))), "{result:?}");
+        assert!(!reached);
+        assert_sequence_ran(&flasher.take_effects());
+    }
+
+    #[test]
+    fn a_sequence_whose_step_fails_is_reported_as_run() {
+        let (mut session, mut flasher, _) = setup(Sequence::default());
+        let result: Result<(), _> =
+            flasher.run_with_flash(&mut session, |_, _| Err(FlashError::ChipEraseNotSupported));
+        assert!(
+            matches!(result, Err(FlashError::ChipEraseNotSupported)),
+            "{result:?}"
+        );
+        assert_sequence_ran(&flasher.take_effects());
+    }
+
+    #[test]
+    fn a_host_chip_erase_that_fails_is_reported_with_its_algorithm() {
+        let (mut session, mut flasher, name) = setup(Sequence {
+            erase_fails: true,
+            ..Default::default()
+        });
+        let mut progress = FlashProgress::empty();
+        let result = flasher.run_erase_all(&mut session, &mut progress);
+        assert!(
+            matches!(result, Err(FlashError::ChipEraseFailed { .. })),
+            "{result:?}"
+        );
+        let effects = flasher.take_effects();
+        assert!(effects.erase_sequence_ran);
+        assert_eq!(effects.chip_erased_algorithms, [name]);
+        assert_sequence_ran(&effects);
+    }
+
+    #[test]
+    fn effects_are_taken_once() {
+        let (mut session, mut flasher, _) = setup(Sequence::default());
+        let _ = flasher.run_with_flash(&mut session, |_, _| Ok(()));
+        let _ = flasher.take_effects();
+        assert_eq!(flasher.take_effects(), TargetEffects::default());
     }
 }

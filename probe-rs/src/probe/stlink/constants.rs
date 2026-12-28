@@ -102,6 +102,17 @@ pub enum Status {
     Other(u8),
 }
 
+impl std::fmt::Display for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Status::JtagNoDeviceConnected => f.write_str(
+                "No device connected, or a non-ST device is connected and the probe is refusing it",
+            ),
+            _ => write!(f, "{:?}", self),
+        }
+    }
+}
+
 impl From<u8> for Status {
     fn from(value: u8) -> Status {
         match value {
@@ -143,7 +154,7 @@ impl From<u8> for Status {
 /// Map from SWD frequency in Hertz to delay loop count.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum SwdFrequencyToDelayCount {
-    Hz4600000 = 0,
+    Hz4000000 = 0,
     Hz1800000 = 1, // Default
     Hz1200000 = 2,
     Hz950000 = 3,
@@ -164,7 +175,7 @@ impl SwdFrequencyToDelayCount {
     /// if possible. If this is not possible, returns `None`.
     pub(crate) fn find_setting(frequency: u32) -> Option<SwdFrequencyToDelayCount> {
         Some(match frequency {
-            _ if frequency >= 4_600 => Self::Hz4600000,
+            _ if frequency >= 4_000 => Self::Hz4000000,
             _ if frequency >= 1_800 => Self::Hz1800000,
             _ if frequency >= 1_200 => Self::Hz1200000,
             _ if frequency >= 950 => Self::Hz950000,
@@ -183,7 +194,7 @@ impl SwdFrequencyToDelayCount {
     /// Get the SWD frequency in kHz
     pub(crate) fn to_khz(self) -> u32 {
         match self {
-            Self::Hz4600000 => 4600,
+            Self::Hz4000000 => 4000,
             Self::Hz1800000 => 1800,
             Self::Hz1200000 => 1200,
             Self::Hz950000 => 950,
@@ -286,12 +297,16 @@ mod test {
         );
 
         assert_eq!(
-            SwdFrequencyToDelayCount::find_setting(46_000).unwrap(),
-            SwdFrequencyToDelayCount::Hz4600000
+            SwdFrequencyToDelayCount::find_setting(3_999).unwrap(),
+            SwdFrequencyToDelayCount::Hz1800000
+        );
+        assert_eq!(
+            SwdFrequencyToDelayCount::find_setting(4_000).unwrap(),
+            SwdFrequencyToDelayCount::Hz4000000
         );
         assert_eq!(
             SwdFrequencyToDelayCount::find_setting(u32::MAX).unwrap(),
-            SwdFrequencyToDelayCount::Hz4600000
+            SwdFrequencyToDelayCount::Hz4000000
         );
     }
 

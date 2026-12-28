@@ -1,5 +1,5 @@
 use super::*;
-use crate::{BreakpointCause, HaltReason};
+use crate::{BreakpointCause, HaltReason, VectorCatchCondition};
 
 fn clear_facts() -> KeepCoreFacts {
     KeepCoreFacts {
@@ -228,4 +228,197 @@ mod mocked {
         let keys: HashSet<RegisterId> = snapshot.registers.keys().copied().collect();
         assert_eq!(keys, all);
     }
+}
+
+const RESET_CATCH: u32 = 1;
+const HARD_FAULT_CATCH: u32 = 1 << 10;
+
+// Each catch a client can have on before the erase, with its DEMCR bit
+const CLIENT_CATCHES: [(Option<VectorCatchCondition>, u32); 3] = [
+    (None, 0),
+    (Some(VectorCatchCondition::CoreReset), RESET_CATCH),
+    (Some(VectorCatchCondition::HardFault), HARD_FAULT_CATCH),
+];
+
+// A halted fake core with the catch of the client on
+fn session_with_catch(
+    probe: crate::probe::fake_probe::FakeProbe,
+    chip: &str,
+    catch: Option<VectorCatchCondition>,
+) -> Session {
+    let mut session = probe
+        .into_probe()
+        .attach(chip, crate::Permissions::default())
+        .unwrap();
+    let mut core = session.core(0).unwrap();
+    core.halt(HALT_TIMEOUT).unwrap();
+    if let Some(catch) = catch {
+        core.enable_vector_catch(catch).unwrap();
+    }
+    drop(core);
+    session
+}
+
+fn catches_on(session: &mut Session) -> u32 {
+    let mut core = session.core(0).unwrap();
+    let demcr = core.read_word_32(Demcr::get_mmio_address()).unwrap();
+    demcr & (RESET_CATCH | HARD_FAULT_CATCH)
+}
+
+// Erases one sector with the core kept
+fn erase_kept(session: &mut Session) -> Result<(), FlashError> {
+    use crate::flashing::{EraseOptions, FlashProgress, erase_with_options};
+
+    const FLASH: u64 = 0x0800_0000;
+    // VTOR of the fake core reads 0, so its reset vector is at 4
+    const RESET_VECTOR: u64 = 4;
+    const RESET_HANDLER: u32 = 0x0800_0100;
+
+    let mut core = session.core(0).unwrap();
+    core.write_word_32(RESET_VECTOR, RESET_HANDLER | 1).unwrap();
+    drop(core);
+    let options = EraseOptions {
+        keep_core: true,
+        ..Default::default()
+    };
+    let mut progress = FlashProgress::empty();
+    erase_with_options(session, &mut progress, FLASH, FLASH + 1, options)
+}
+
+// The erase turns the reset catch on, no later reset may do it again
+#[test]
+fn a_reset_after_an_erase_sets_only_the_catches_of_the_client() {
+    use crate::probe::fake_probe::FakeProbe;
+
+    // Armv6-M, Armv7-M and Armv8-M
+    for chip in ["STM32F072RB", "STM32F407VG", "STM32U575ZI"] {
+        // A good erase names the PC of its routines: init, then the sector erase
+        let (probe, _, runs) = FakeProbe::with_mocked_core_running_routines();
+        let mut session = session_with_catch(probe, chip, None);
+        // The attach started the core too
+        runs.lock().unwrap().clear();
+        erase_kept(&mut session).unwrap();
+        let erase_pc = runs.lock().unwrap()[1].pc;
+
+        for (catch, bits) in CLIENT_CATCHES {
+            for ending in ["erased", "routine failed", "reset in the routine"] {
+                let row = format!("{chip}, client catches {bits:#x}, {ending}");
+                let (probe, handles, _) = match ending {
+                    "erased" => FakeProbe::with_mocked_core_running_routines(),
+                    "routine failed" => FakeProbe::with_mocked_core_failing_routine_at(erase_pc),
+                    _ => FakeProbe::with_mocked_core_resetting_in_routine_at(erase_pc),
+                };
+                let mut session = session_with_catch(probe, chip, catch);
+                let result = erase_kept(&mut session);
+                let as_planned = match &result {
+                    Ok(()) => ending == "erased",
+                    Err(FlashError::KeepCoreResetDuringErase) => ending == "reset in the routine",
+                    Err(FlashError::RoutineCallFailed { .. }) => ending == "routine failed",
+                    Err(_) => false,
+                };
+                assert!(as_planned, "{row}: {result:?}");
+                assert_eq!(catches_on(&mut session), bits, "{row}, after the erase");
+
+                handles.writes.lock().unwrap().clear();
+                session.core(0).unwrap().reset().unwrap();
+                assert_eq!(catches_on(&mut session), bits, "{row}, after a reset");
+                let writes = std::mem::take(&mut *handles.writes.lock().unwrap());
+                assert!(
+                    writes
+                        .iter()
+                        .filter(|(address, _)| *address == Demcr::get_mmio_address())
+                        .all(|(_, demcr)| demcr & RESET_CATCH & !bits == 0),
+                    "{row}: the reset set the reset catch"
+                );
+
+                // A reset that clears DEMCR: the catches of the client come back
+                let mut core = session.core(0).unwrap();
+                core.write_word_32(Demcr::get_mmio_address(), 0).unwrap();
+                core.reset().unwrap();
+                drop(core);
+                assert_eq!(catches_on(&mut session), bits, "{row}, after a full reset");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_failed_write_back_leaves_only_the_catches_of_the_client() {
+    use crate::probe::fake_probe::FakeProbe;
+
+    const RAM: Range<u64> = 0x2000_0000..0x2000_0010;
+
+    for (catch, bits) in CLIENT_CATCHES {
+        let (probe, handles, _) = FakeProbe::with_mocked_core_running_routines();
+        let mut session = session_with_catch(probe, "STM32F407VG", catch);
+        let result = with_cores_kept(&mut session, vec![(0, vec![RAM])], |session| {
+            assert_ne!(catches_on(session) & RESET_CATCH, 0, "the run needs it on");
+            handles.failing_writes.lock().unwrap().insert(RAM.start);
+            Ok(())
+        });
+        assert!(
+            matches!(result, Err(FlashError::KeepCoreRestoreFailed { .. })),
+            "{result:?}"
+        );
+        assert_eq!(
+            catches_on(&mut session),
+            bits,
+            "after the failed write-back"
+        );
+        session.core(0).unwrap().reset().unwrap();
+        assert_eq!(catches_on(&mut session), bits, "after a reset");
+    }
+}
+
+#[test]
+fn an_erase_keeps_the_watchpoint_that_halted_the_core() {
+    use crate::WatchpointAccess;
+    use crate::architecture::arm::armv8m::Dhcsr;
+    use crate::architecture::arm::core::Dfsr;
+    use crate::probe::fake_probe::FakeProbe;
+
+    const WATCHED: u64 = 0x2000_0100;
+    const DWT_CTRL: u64 = 0xE000_1000;
+    const ONE_COMPARATOR: u32 = 1 << 28;
+    const FUNCTION_0: u64 = 0xE000_1028;
+    const MATCHED: u32 = 1 << 24;
+    const DFSR_DWTTRAP: u8 = 1 << 2;
+
+    let (probe, handles, _) = FakeProbe::with_mocked_core_running_routines();
+    // The attach reads the number of comparators
+    handles
+        .words
+        .lock()
+        .unwrap()
+        .insert(DWT_CTRL, ONE_COMPARATOR);
+    let mut session = probe
+        .into_probe()
+        .attach("STM32F407VG", crate::Permissions::default())
+        .unwrap();
+
+    // The core runs into the watchpoint
+    let mut core = session.core(0).unwrap();
+    core.set_hw_watchpoint(WATCHED, 4, WatchpointAccess::Write)
+        .unwrap();
+    let function = core.read_word_32(FUNCTION_0).unwrap();
+    core.write_word_32(FUNCTION_0, function | MATCHED).unwrap();
+    // As bytes, since a word written to DFSR clears its bits
+    core.write_8(Dfsr::get_mmio_address(), &[DFSR_DWTTRAP, 0, 0, 0])
+        .unwrap();
+    let mut dhcsr = Dhcsr(0);
+    dhcsr.set_c_halt(true);
+    dhcsr.set_c_debugen(true);
+    dhcsr.enable_write();
+    core.write_word_32(Dhcsr::get_mmio_address(), dhcsr.into())
+        .unwrap();
+    let on_watchpoint = CoreStatus::Halted(HaltReason::Watchpoint);
+    assert_eq!(core.status().unwrap(), on_watchpoint);
+    assert_eq!(core.matched_hw_watchpoints(), [WATCHED]);
+    drop(core);
+
+    erase_kept(&mut session).unwrap();
+
+    let mut core = session.core(0).unwrap();
+    assert_eq!(core.status().unwrap(), on_watchpoint);
+    assert_eq!(core.matched_hw_watchpoints(), [WATCHED]);
 }

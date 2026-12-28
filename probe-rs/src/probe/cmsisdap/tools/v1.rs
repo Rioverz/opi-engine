@@ -5,6 +5,7 @@ use crate::probe::{
     DebugProbeInfo, ProbeCreationError, ProbeTransport, UsbSelector,
     cmsisdap::{CmsisDapDevice, CmsisDapFactory, commands::DEFAULT_USB_TIMEOUT},
     list::ProbeListItem,
+    usb_util::list_usb_devices,
 };
 use hidapi::HidApi;
 
@@ -19,7 +20,11 @@ pub(super) fn list_hid_only_devices(probes: &mut Vec<ProbeListItem>) {
         return;
     };
 
-    for info in api.device_list().filter_map(get_cmsisdap_hid_info) {
+    let usb_devices = usb_devices();
+    let candidates = api.device_list().filter_map(|device| {
+        get_cmsisdap_hid_info(device).filter(|_| hid_interface_qualifies(device, &usb_devices))
+    });
+    for info in candidates {
         let ProbeTransport::Usb(hid) = &info.transport else {
             continue;
         };
@@ -68,6 +73,62 @@ fn get_cmsisdap_hid_info(device: &hidapi::DeviceInfo) -> Option<DebugProbeInfo> 
     }
 }
 
+/// The USB devices as nusb lists them, to read the interface strings that hidapi cannot.
+///
+/// Empty if listing fails.
+fn usb_devices() -> Vec<nusb::DeviceInfo> {
+    list_usb_devices()
+        .map(|devices| devices.collect())
+        .unwrap_or_default()
+}
+
+/// Whether nusb's view of the device behind `hid` leaves `hid` a candidate CMSIS-DAP interface.
+///
+/// hidapi cannot read interface strings, so without that view the product string decides alone.
+fn hid_interface_qualifies(hid: &hidapi::DeviceInfo, usb_devices: &[nusb::DeviceInfo]) -> bool {
+    let Ok(number) = u8::try_from(hid.interface_number()) else {
+        return true;
+    };
+    let Some(device) = usb_devices.iter().find(|device| {
+        device.vendor_id() == hid.vendor_id()
+            && device.product_id() == hid.product_id()
+            // hidapi gives a missing serial as "", nusb as None.
+            && device.serial_number().unwrap_or("") == hid.serial_number().unwrap_or("")
+    }) else {
+        return true;
+    };
+    let interfaces: Vec<_> = device
+        .interfaces()
+        .map(|i| (i.interface_number(), i.class(), i.interface_string()))
+        .collect();
+    let qualifies = hid_may_be_cmsis_dap(&interfaces, number);
+    if !qualifies {
+        tracing::trace!(
+            "HID interface {number} is not named CMSIS-DAP and is not the only candidate"
+        );
+    }
+    qualifies
+}
+
+/// Whether HID interface `hid` may be the CMSIS-DAP interface of a device whose interfaces are
+/// `interfaces`, each given as its number, class and string.
+///
+/// The spec has a composite device name its CMSIS-DAP interface. A HID named anything else is
+/// taken on the product string alone only while nothing else on the device could be the probe:
+/// no second HID, and no interface named CMSIS-DAP. NXP's MCU-Link firmware, for one, has trace,
+/// power and serial-bridge HIDs and a product string that says CMSIS-DAP.
+fn hid_may_be_cmsis_dap(interfaces: &[(u8, u8, Option<&str>)], hid: u8) -> bool {
+    let Some(&(_, _, name)) = interfaces.iter().find(|(number, ..)| *number == hid) else {
+        return true;
+    };
+    match name {
+        Some(name) if !is_cmsis_dap(name) => !interfaces.iter().any(|&(number, class, name)| {
+            number != hid && (class == USB_CLASS_HID || name.is_some_and(is_cmsis_dap))
+        }),
+        _ => true,
+    }
+}
+
 /// Whether hidapi may find the device that `selector` selects: unless nusb lists a matching
 /// device, and none of the matching devices has a HID interface.
 pub(super) fn may_find_device(selector: &UsbSelector, devices: &[nusb::DeviceInfo]) -> bool {
@@ -88,9 +149,12 @@ fn may_have_hid_interface(device: &nusb::DeviceInfo) -> bool {
 ///
 /// `hid_device_info` is the probe as nusb listed it, if it did. It picks the HID interface when
 /// the probe has several.
+///
+/// Skips the probes with a serial number in `held`, where `""` stands for no serial number.
 pub(super) fn open_device(
     selector: &UsbSelector,
     hid_device_info: Option<DebugProbeInfo>,
+    held: &[String],
 ) -> Result<(CmsisDapDevice, Option<String>), ProbeCreationError> {
     // If nusb failed or the device didn't support v2, try using hidapi to open in v1 mode.
     let vid = selector.vendor_id;
@@ -110,6 +174,7 @@ pub(super) fn open_device(
     };
 
     let mut device_list = hid_api.device_list();
+    let usb_devices = usb_devices();
 
     // We have to filter manually so that we can check the correct HID interface number.
     // Using HidApi::open() will return the first device which matches PID and VID,
@@ -119,7 +184,8 @@ pub(super) fn open_device(
             let mut device_match = info.vendor_id() == vid && info.product_id() == pid;
 
             if let Some(sn) = sn {
-                device_match &= Some(sn) == info.serial_number();
+                // `VID:PID:` selects the probe without a serial number.
+                device_match &= sn == info.serial_number().unwrap_or("");
             }
 
             if let Some(hid_interface) = hid_device_info.as_ref().and_then(|info| {
@@ -132,6 +198,8 @@ pub(super) fn open_device(
             }
 
             device_match
+                && !is_held(info.serial_number(), held)
+                && hid_interface_qualifies(info, &usb_devices)
         })
         .ok_or(ProbeCreationError::NotFound)?;
 
@@ -164,6 +232,10 @@ pub(super) fn open_device(
             Err(ProbeCreationError::NotFound)
         }
     }
+}
+
+fn is_held(serial_number: Option<&str>, held: &[String]) -> bool {
+    held.iter().any(|held| held == serial_number.unwrap_or(""))
 }
 
 /// The size of the output report in the HID interface's report descriptor.
@@ -226,15 +298,9 @@ fn output_report_size(descriptor: &[u8]) -> Option<u16> {
 
 /// Manual override of HID report size, for when the report descriptor gives none.
 ///
-/// This is only needed for devices which:
-///
-/// 1. Don't use the default 64 bytes, and
-/// 2. Don't respond to being asked the report size until they've received a full packet,
-///    causing a long delay at startup as many 64-byte packets must be sent with a timeout
-///    between each one.
-///
-/// Devices not on this list will still work but with a slow startup time
-/// as the packet size is auto-determined.
+/// This is only needed for devices which don't use the default 64 bytes. They don't answer
+/// until they have received a whole report, so one that is not on this list can't be opened
+/// unless its report descriptor can be read. OpenOCD keeps a list like this too.
 fn hid_report_size(device: &hidapi::DeviceInfo) -> usize {
     // EDBG are 512-bytes and don't respond until you give them 512 bytes.
     // The nEDBG on the Curiosity Nano boards also says "EDBG" in its
@@ -249,14 +315,87 @@ fn hid_report_size(device: &hidapi::DeviceInfo) -> usize {
     }
 
     // Default for almost all CMSIS-DAPv1 devices.
-    // Devices are queried at startup for their packet size so it can usually be increased quickly
-    // if needed; only some devices are annoying to query the packet size so are worth an override.
     64
 }
 
 #[cfg(test)]
 mod tests {
-    use super::output_report_size;
+    use super::super::USB_CMSIS_DAP_CLASS;
+    use super::{USB_CLASS_HID, hid_may_be_cmsis_dap, is_held, output_report_size};
+
+    const CDC: u8 = 0x02;
+    const CDC_DATA: u8 = 0x0A;
+
+    /// An interface's number, class and string.
+    type Interface = (u8, u8, Option<&'static str>);
+
+    #[test]
+    fn only_a_probe_with_the_serial_number_of_a_held_one_is_held() {
+        let held = ["A".to_string(), "B".to_string()];
+        assert!(is_held(Some("A"), &held));
+        assert!(is_held(Some("B"), &held));
+        assert!(!is_held(Some("C"), &held));
+        assert!(!is_held(None, &held));
+        assert!(!is_held(Some("A"), &[]));
+        assert!(!is_held(None, &[]));
+
+        // A held probe without a serial number.
+        let held = [String::new()];
+        assert!(is_held(None, &held));
+        assert!(!is_held(Some("A"), &held));
+    }
+
+    #[test]
+    fn hid_may_be_cmsis_dap_by_interface_names() {
+        // NXP's MCU-Link Pro firmware with its SWD jumper fitted.
+        let mcu_link_pro = [
+            (0, USB_CLASS_HID, Some("MCU-LINK NXP POWER")),
+            (1, CDC, Some("VCOM")),
+            (2, CDC_DATA, Some("VCOM")),
+            (3, CDC, Some("VCOM2")),
+            (4, CDC_DATA, Some("VCOM2")),
+            (5, USB_CLASS_HID, Some("LPCSIO")),
+        ];
+        // NXP's MCU-Link firmware: a v2 interface and a trace HID.
+        let mcu_link = [
+            (
+                0,
+                USB_CMSIS_DAP_CLASS,
+                Some("MCU-LINK (r0FB) CMSIS-DAP V3.172"),
+            ),
+            (1, USB_CLASS_HID, Some("MCU-LINK NXP TRACE")),
+            (2, CDC, Some("VCOM")),
+            (3, CDC_DATA, Some("VCOM")),
+        ];
+        // The LPC-Link2's HIDs, as OpenOCD's interface-zero quirk for it lists them.
+        let lpc_link2 = [
+            (0, USB_CLASS_HID, Some("LPC-LINK2 CMSIS-DAP V5.224")),
+            (1, CDC, None),
+            (2, CDC_DATA, None),
+            (3, USB_CLASS_HID, Some("LPCSIO")),
+            (4, USB_CLASS_HID, Some("LPC-LINK2 DATA PORT")),
+        ];
+        let lone_hid = [
+            (0, USB_CLASS_HID, Some("HID Interface")),
+            (1, CDC, Some("VCOM")),
+            (2, CDC_DATA, None),
+        ];
+        let unnamed_hid = [(0, USB_CLASS_HID, None), (1, USB_CLASS_HID, Some("LPCSIO"))];
+
+        let cases: &[(&str, &[Interface], u8, bool)] = &[
+            ("MCU-Link Pro power HID", &mcu_link_pro, 0, false),
+            ("MCU-Link Pro serial-bridge HID", &mcu_link_pro, 5, false),
+            ("MCU-Link trace HID", &mcu_link, 1, false),
+            ("LPC-Link2 CMSIS-DAP HID", &lpc_link2, 0, true),
+            ("LPC-Link2 serial-bridge HID", &lpc_link2, 3, false),
+            ("LPC-Link2 data-port HID", &lpc_link2, 4, false),
+            ("lone HID", &lone_hid, 0, true),
+            ("unnamed HID", &unnamed_hid, 0, true),
+        ];
+        for (name, interfaces, hid, expected) in cases {
+            assert_eq!(hid_may_be_cmsis_dap(interfaces, *hid), *expected, "{name}");
+        }
+    }
 
     /// A vendor-defined descriptor in the shape of TinyUSB's `TUD_HID_REPORT_DESC_GENERIC_INOUT`,
     /// with `items` inside its application collection.

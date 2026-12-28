@@ -5,6 +5,7 @@ use std::time::Duration;
 use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 
+use crate::file::ServerPath;
 use crate::{Key, RpcResult, Session};
 
 // Separate from DebugProbeInfo because we can't serialize a &dyn ProbeFactory
@@ -25,11 +26,14 @@ pub struct DebugProbeEntry {
 /// How a debug probe is reached. See `probe_rs::probe::ProbeTransport`.
 #[derive(Debug, Serialize, Deserialize, Clone, Schema, PartialEq)]
 pub enum ProbeTransport {
-    /// A USB probe, or for now a probe that is not on USB but is listed with a placeholder VID and
-    /// PID. See `probe_rs::probe::ProbeTransport::Usb`.
+    /// A USB probe.
     Usb(UsbProbeEntry),
     /// A probe reached over TCP.
     Tcp(TcpAddress),
+    /// A probe reached over a Unix socket.
+    Unix(UnixAddress),
+    /// A device of the host that is not a USB probe.
+    Device(DeviceAddress),
 }
 
 /// A probe reached over TCP. See `probe_rs::probe::TcpAddress`.
@@ -42,6 +46,32 @@ pub struct TcpAddress {
 impl Display for TcpAddress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "tcp://{}@{}", self.driver, self.address)
+    }
+}
+
+/// A probe reached over a Unix socket. See `probe_rs::probe::UnixAddress`.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Schema)]
+pub struct UnixAddress {
+    pub driver: String,
+    pub path: String,
+}
+
+impl Display for UnixAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unix://{}@{}", self.driver, self.path)
+    }
+}
+
+/// A device of the host that is not a USB probe. See `probe_rs::probe::DeviceAddress`.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Schema)]
+pub struct DeviceAddress {
+    pub driver: String,
+    pub address: String,
+}
+
+impl Display for DeviceAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "dev://{}@{}", self.driver, self.address)
     }
 }
 
@@ -73,6 +103,8 @@ impl Display for ProbeTransport {
                 write!(f, ":{}", usb.serial_number)
             }
             ProbeTransport::Tcp(address) => address.fmt(f),
+            ProbeTransport::Unix(address) => address.fmt(f),
+            ProbeTransport::Device(address) => address.fmt(f),
         }
     }
 }
@@ -98,6 +130,8 @@ impl DebugProbeEntry {
                 usb_location: usb.usb_location.clone(),
             }),
             ProbeTransport::Tcp(address) => DebugProbeSelector::Tcp(address.clone()),
+            ProbeTransport::Unix(address) => DebugProbeSelector::Unix(address.clone()),
+            ProbeTransport::Device(address) => DebugProbeSelector::Device(address.clone()),
         }
     }
 }
@@ -152,11 +186,14 @@ pub enum WireProtocol {
 /// Describes the way a probe should be selected. See `probe_rs::probe::DebugProbeSelector`.
 #[derive(Clone, Debug, Serialize, Deserialize, Schema)]
 pub enum DebugProbeSelector {
-    /// A USB probe, or for now a probe that is not on USB but is selected with a placeholder VID
-    /// and PID. See `probe_rs::probe::DebugProbeSelector::Usb`.
+    /// A USB probe.
     Usb(UsbSelector),
     /// A probe reached over TCP.
     Tcp(TcpAddress),
+    /// A probe reached over a Unix socket.
+    Unix(UnixAddress),
+    /// A device of the host that is not a USB probe.
+    Device(DeviceAddress),
 }
 
 /// Selects a USB probe. See `probe_rs::probe::UsbSelector`.
@@ -178,6 +215,9 @@ pub struct UsbSelector {
 #[derive(Clone, Debug, Serialize, Deserialize, Schema)]
 pub struct AttachRequest {
     pub chip: Option<String>,
+    /// The image to run or flash. Attach falls back to its chip when it detects none, and fails if
+    /// the image is built for a different chip than the target.
+    pub image: Option<ServerPath>,
     pub protocol: Option<WireProtocol>,
     pub probe: DebugProbeEntry,
     pub speed: Option<u32>,

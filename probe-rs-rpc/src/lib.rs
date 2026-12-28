@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 pub struct Session;
 pub struct FlashLoader;
 pub struct RttClient;
+#[derive(Debug)]
 pub struct TempFileHandle;
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -166,6 +167,7 @@ pub mod disassemble;
 pub mod file;
 pub mod flash;
 pub mod format;
+pub mod host_calls;
 pub mod info;
 pub mod memory;
 pub mod monitor;
@@ -173,7 +175,6 @@ pub mod probe;
 pub mod reset;
 pub mod rtt_client;
 pub mod rtt_config;
-pub mod semihosting_options;
 pub mod stack_trace;
 pub mod test;
 pub mod transport;

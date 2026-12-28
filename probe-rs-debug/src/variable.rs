@@ -1180,7 +1180,7 @@ impl Variable {
             return;
         }
 
-        if matches!(self.type_name, VariableType::Pointer(_)) {
+        if matches!(self.type_name.inner(), VariableType::Pointer(_)) {
             // The value of a pointer is the address that it holds, not the place that holds the
             // pointer.
             let value = if let Some(location) =
@@ -1354,13 +1354,9 @@ impl Variable {
             return None;
         };
 
-        self.byte_size.map(|byte_size| {
-            if byte_size == 0 {
-                address..address + 4
-            } else {
-                address..(address + byte_size)
-            }
-        })
+        let byte_size = self.byte_size?;
+        let end = address.checked_add(if byte_size == 0 { 4 } else { byte_size })?;
+        Some(address..end)
     }
 }
 

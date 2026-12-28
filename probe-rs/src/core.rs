@@ -1,28 +1,20 @@
 use crate::{
     CoreType, Endian, InstructionSet, MemoryInterface, Target,
-    architecture::{
-        arm::sequences::{ArmDebugSequence, DefaultArmSequence},
-        riscv::sequences::{DefaultRiscvSequence, RiscvDebugSequence},
-        xtensa::sequences::{DefaultXtensaSequence, XtensaDebugSequence},
-    },
-    config::DebugSequence,
-    error::{BreakpointError, Error, WatchpointError},
+    error::{BreakpointError, Error},
     memory::CoreMemoryInterface,
 };
-pub use probe_rs_target::{Architecture, CoreAccessOptions};
-use probe_rs_target::{
-    ArmCoreAccessOptions, MemoryRegion, RiscvCoreAccessOptions, XtensaCoreAccessOptions,
-};
-use std::{sync::Arc, time::Duration};
+pub use probe_rs_target::Architecture;
+use probe_rs_target::MemoryRegion;
+use std::time::Duration;
 
-pub mod core_state;
+pub(crate) mod core_state;
 pub mod core_status;
 #[cfg(feature = "coredump")]
 pub mod dump;
 pub mod memory_mapped_registers;
 pub mod registers;
 
-pub use core_state::*;
+pub(crate) use core_state::CombinedCoreState;
 pub use core_status::*;
 pub use memory_mapped_registers::MemoryMappedRegister;
 pub use registers::*;
@@ -45,8 +37,75 @@ pub enum WatchpointAccess {
     ReadWrite,
 }
 
-/// A generic interface to control a MCU core.
+/// Access to the registers and memory of a core, and its description.
 pub trait CoreInterface: MemoryInterface {
+    /// Read the value of a core register.
+    fn read_core_reg(&mut self, address: RegisterId) -> Result<RegisterValue, Error>;
+
+    /// Write the value of a core register.
+    fn write_core_reg(&mut self, address: RegisterId, value: RegisterValue) -> Result<(), Error>;
+
+    /// Returns a list of all the registers of this core.
+    fn registers(&self) -> &'static CoreRegisters;
+
+    /// Returns the program counter register.
+    fn program_counter(&self) -> &'static CoreRegister;
+
+    /// Returns the frame pointer register.
+    fn frame_pointer(&self) -> &'static CoreRegister;
+
+    /// Returns the stack pointer register.
+    fn stack_pointer(&self) -> &'static CoreRegister;
+
+    /// Returns the return address register, a.k.a. link register.
+    fn return_address(&self) -> &'static CoreRegister;
+
+    /// Get the `Architecture` of the Core.
+    fn architecture(&self) -> Architecture;
+
+    /// Get the `CoreType` of the Core
+    fn core_type(&self) -> CoreType;
+
+    /// Determine the instruction set the core is operating in
+    /// This must be queried while halted as this is a runtime
+    /// decision for some core types
+    fn instruction_set(&mut self) -> Result<InstructionSet, Error>;
+
+    /// Return which endianness the core is currently in. Some cores
+    /// allow for changing the endianness.
+    fn endianness(&mut self) -> Result<Endian, Error> {
+        // Return little endian, since that is the most common mode by far.
+        Ok(Endian::Little)
+    }
+
+    /// Determine if an FPU is present.
+    /// This must be queried while halted as this is a runtime
+    /// decision for some core types.
+    fn fpu_support(&mut self) -> Result<bool, Error>;
+
+    /// Determine the number of floating point registers.
+    /// This must be queried while halted as this is a runtime
+    /// decision for some core types.
+    fn floating_point_register_count(&mut self) -> Result<usize, Error>;
+
+    /// Check if the integer size is 64-bit
+    fn is_64_bit(&self) -> bool {
+        false
+    }
+
+    /// Spill registers into memory.
+    fn spill_registers(&mut self) -> Result<(), Error> {
+        // For most architectures, this is not necessary. Use cases include processors
+        // that have a windowed register file, where the whole register file is not visible at once.
+        Ok(())
+    }
+}
+
+/// The execution control of a core, implemented by each architecture. [`Core`] drives it.
+pub(crate) trait CoreDriver: CoreInterface {
+    /// Returns the state of the core that is the same for every architecture.
+    fn common_state(&self) -> &CommonCoreState;
+
     /// Wait until the core is halted. If the core does not halt on its own,
     /// a [`DebugProbeError::Timeout`](crate::probe::DebugProbeError::Timeout) error will be returned.
     fn wait_for_core_halted(&mut self, timeout: Duration) -> Result<(), Error>;
@@ -80,12 +139,6 @@ pub trait CoreInterface: MemoryInterface {
     /// Steps one instruction and then enters halted state again.
     fn step(&mut self) -> Result<CoreInformation, Error>;
 
-    /// Read the value of a core register.
-    fn read_core_reg(&mut self, address: RegisterId) -> Result<RegisterValue, Error>;
-
-    /// Write the value of a core register.
-    fn write_core_reg(&mut self, address: RegisterId, value: RegisterValue) -> Result<(), Error>;
-
     /// Returns all the available breakpoint units of the core.
     fn available_breakpoint_units(&mut self) -> Result<u32, Error>;
 
@@ -109,81 +162,49 @@ pub trait CoreInterface: MemoryInterface {
         Ok(0)
     }
 
-    /// The address each hardware watchpoint unit watches, `None` for a free unit.
-    fn hw_watchpoints(&mut self) -> Result<Vec<Option<u64>>, Error> {
-        Ok(vec![])
-    }
-
-    /// Sets a watchpoint on `addr` for `access`, using unit `unit_index`.
+    /// Sets a watchpoint on the `len` bytes at `addr` for `access`. A set
+    /// equal to one already set does nothing, and a different one at `addr`
+    /// is refused.
     fn set_hw_watchpoint(
         &mut self,
-        _unit_index: usize,
         _addr: u64,
+        _len: u32,
         _access: WatchpointAccess,
     ) -> Result<(), Error> {
         Err(Error::NotImplemented("hardware watchpoints"))
     }
 
-    /// Clears the watchpoint configured in unit `unit_index`.
-    fn clear_hw_watchpoint(&mut self, _unit_index: usize) -> Result<(), Error> {
+    /// Clears the watchpoint this session set on `addr`.
+    fn clear_hw_watchpoint(&mut self, _addr: u64) -> Result<(), Error> {
         Err(Error::NotImplemented("hardware watchpoints"))
     }
 
-    /// Disables every hardware watchpoint unit, whoever set it.
+    /// Clears every watchpoint this session set.
     fn clear_all_hw_watchpoints(&mut self) -> Result<(), Error> {
-        for (unit_index, watchpoint) in self.hw_watchpoints()?.into_iter().enumerate() {
-            if watchpoint.is_some() {
-                self.clear_hw_watchpoint(unit_index)?;
-            }
-        }
         Ok(())
     }
 
-    /// Returns a list of all the registers of this core.
-    fn registers(&self) -> &'static CoreRegisters;
+    /// Disables every watchpoint unit this session did not set.
+    fn wipe_hw_watchpoints(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
 
-    /// Returns the program counter register.
-    fn program_counter(&self) -> &'static CoreRegister;
+    /// The addresses of the watchpoints that matched at the last halt.
+    fn matched_hw_watchpoints(&self) -> Vec<u64> {
+        vec![]
+    }
 
-    /// Returns the frame pointer register.
-    fn frame_pointer(&self) -> &'static CoreRegister;
+    /// Turns the watchpoints this session set off and keeps them to write back. Returns
+    /// whether the session set any.
+    fn turn_off_hw_watchpoints(&mut self) -> bool {
+        false
+    }
 
-    /// Returns the stack pointer register.
-    fn stack_pointer(&self) -> &'static CoreRegister;
-
-    /// Returns the return address register, a.k.a. link register.
-    fn return_address(&self) -> &'static CoreRegister;
+    /// Writes every watchpoint this session set back to its unit.
+    fn write_back_hw_watchpoints(&mut self) {}
 
     /// Returns `true` if hardware breakpoints are enabled, `false` otherwise.
     fn hw_breakpoints_enabled(&self) -> bool;
-
-    /// Get the `Architecture` of the Core.
-    fn architecture(&self) -> Architecture;
-
-    /// Get the `CoreType` of the Core
-    fn core_type(&self) -> CoreType;
-
-    /// Determine the instruction set the core is operating in
-    /// This must be queried while halted as this is a runtime
-    /// decision for some core types
-    fn instruction_set(&mut self) -> Result<InstructionSet, Error>;
-
-    /// Return which endianness the core is currently in. Some cores
-    /// allow for changing the endianness.
-    fn endianness(&mut self) -> Result<Endian, Error> {
-        // Return little endian, since that is the most common mode by far.
-        Ok(Endian::Little)
-    }
-
-    /// Determine if an FPU is present.
-    /// This must be queried while halted as this is a runtime
-    /// decision for some core types.
-    fn fpu_support(&mut self) -> Result<bool, Error>;
-
-    /// Determine the number of floating point registers.
-    /// This must be queried while halted as this is a runtime
-    /// decision for some core types.
-    fn floating_point_register_count(&mut self) -> Result<usize, Error>;
 
     /// Set the reset catch setting.
     ///
@@ -209,18 +230,6 @@ pub trait CoreInterface: MemoryInterface {
     fn disable_vector_catch(&mut self, _condition: VectorCatchCondition) -> Result<(), Error> {
         Err(Error::NotImplemented("vector catch"))
     }
-
-    /// Check if the integer size is 64-bit
-    fn is_64_bit(&self) -> bool {
-        false
-    }
-
-    /// Spill registers into memory.
-    fn spill_registers(&mut self) -> Result<(), Error> {
-        // For most architectures, this is not necessary. Use cases include processors
-        // that have a windowed register file, where the whole register file is not visible at once.
-        Ok(())
-    }
 }
 
 /// Generic core handle representing a physical core on an MCU.
@@ -230,11 +239,34 @@ pub trait CoreInterface: MemoryInterface {
 /// As soon as you did your atomic task (e.g. halt the core, read the core state and all other debug relevant info) you should drop this object,
 /// to allow potential other shareholders of the session struct to grab a core handle too.
 pub struct Core<'probe> {
-    id: usize,
-    name: &'probe str,
+    inner: Box<dyn CoreDriver + 'probe>,
     target: &'probe Target,
+}
 
-    inner: Box<dyn CoreInterface + 'probe>,
+/// The state of a core that is the same for every architecture. The session keeps it between
+/// attaches, and the architecture code keeps it up to date.
+#[derive(Debug)]
+pub(crate) struct CommonCoreState {
+    pub(crate) id: usize,
+
+    /// The status of the core when it was last read or changed.
+    pub(crate) status: CoreStatus,
+}
+
+impl CommonCoreState {
+    /// Creates the common state of core `id`.
+    pub(crate) fn new(id: usize) -> Self {
+        Self {
+            id,
+            status: CoreStatus::Unknown,
+        }
+    }
+
+    /// A common state for an architecture's unit tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(status: CoreStatus) -> Self {
+        Self { id: 0, status }
+    }
 }
 
 impl CoreMemoryInterface for Core<'_> {
@@ -250,37 +282,26 @@ impl CoreMemoryInterface for Core<'_> {
 }
 
 impl<'probe> Core<'probe> {
-    /// Borrow the boxed CoreInterface mutable.
-    pub fn inner_mut(&mut self) -> &mut Box<dyn CoreInterface + 'probe> {
-        &mut self.inner
-    }
-
     /// Create a new [`Core`].
-    pub(crate) fn new(
-        id: usize,
-        name: &'probe str,
-        target: &'probe Target,
-        core: impl CoreInterface + 'probe,
-    ) -> Core<'probe> {
+    pub(crate) fn new(target: &'probe Target, core: impl CoreDriver + 'probe) -> Core<'probe> {
         Self {
-            id,
-            name,
-            target,
             inner: Box::new(core),
+            target,
         }
     }
 
     /// Returns the memory regions associated with this core.
     pub fn memory_regions(&self) -> impl Iterator<Item = &MemoryRegion> {
+        let name = self.name();
         self.target
             .memory_map
             .iter()
-            .filter(|r| r.cores().iter().any(|m| m == self.name))
+            .filter(move |r| r.cores().iter().any(|m| m == name))
     }
 
     /// Returns the name of the core.
     pub fn name(&self) -> &str {
-        self.name
+        &self.target.cores[self.id()].name
     }
 
     /// Returns the target descriptor of the current `Session`.
@@ -288,23 +309,9 @@ impl<'probe> Core<'probe> {
         self.target
     }
 
-    /// Creates a new [`CoreState`]
-    pub(crate) fn create_state(
-        id: usize,
-        options: CoreAccessOptions,
-        target: &Target,
-        core_type: CoreType,
-    ) -> CombinedCoreState {
-        CombinedCoreState {
-            id,
-            core_state: CoreState::new(ResolvedCoreOptions::new(target, options)),
-            specific_state: SpecificCoreState::from_core_type(core_type),
-        }
-    }
-
     /// Returns the ID of this core.
     pub fn id(&self) -> usize {
-        self.id
+        self.inner.common_state().id
     }
 
     /// Wait until the core is halted. If the core does not halt on its own,
@@ -328,6 +335,11 @@ impl<'probe> Core<'probe> {
     }
 
     /// Continue to execute instructions.
+    ///
+    /// On Cortex-M a core steps first over a breakpoint it halted on, or over an enabled
+    /// breakpoint unit at the PC; the step turns the units off for that one instruction. When
+    /// that step halts the core for another reason, such as a watchpoint, the core stays halted
+    /// with that reason.
     #[tracing::instrument(skip(self))]
     pub fn run(&mut self) -> Result<(), Error> {
         self.inner.run()
@@ -416,6 +428,12 @@ impl<'probe> Core<'probe> {
         self.inner.available_breakpoint_units()
     }
 
+    /// Returns the address of each hardware breakpoint unit, or `None` for a free unit, whether or
+    /// not breakpoints are enabled on the core.
+    pub fn hw_breakpoints(&mut self) -> Result<Vec<Option<u64>>, Error> {
+        self.inner.hw_breakpoints()
+    }
+
     /// Enables breakpoints on this core. If a breakpoint is set, it will halt as soon as it is hit.
     fn enable_breakpoints(&mut self, state: bool) -> Result<(), Error> {
         self.inner.enable_breakpoints(state)
@@ -501,6 +519,12 @@ impl<'probe> Core<'probe> {
         self.inner.set_hw_breakpoint(unit_index, addr)
     }
 
+    /// Clears the hardware breakpoint unit `unit_index`.
+    #[tracing::instrument(skip(self))]
+    pub fn clear_hw_breakpoint_unit(&mut self, unit_index: usize) -> Result<(), Error> {
+        self.inner.clear_hw_breakpoint(unit_index)
+    }
+
     /// Set a hardware breakpoint
     ///
     /// This function will try to clear a hardware breakpoint at `address` if there exists a breakpoint at that address.
@@ -551,46 +575,69 @@ impl<'probe> Core<'probe> {
 
     /// Set a hardware watchpoint
     ///
-    /// This function will try to set a hardware watchpoint on `address` for `access`, re-using
-    /// the unit that already watches `address` if there is one.
+    /// This function will try to set a hardware watchpoint on the `len` bytes at `address`
+    /// for `access`. `len` is a power of two up to the largest the units take, and
+    /// `address` a multiple of it. A unit that this session did not set is never taken.
+    ///
+    /// Setting a watchpoint equal to one already set does nothing, also when the earlier set
+    /// of it failed. A different watchpoint at the same address is refused until that one
+    /// is cleared. After a failed set, or a failed write-back that was logged, clear the
+    /// watchpoint and set it again.
     #[tracing::instrument(skip(self))]
     pub fn set_hw_watchpoint(
         &mut self,
         address: u64,
+        len: u32,
         access: WatchpointAccess,
     ) -> Result<(), Error> {
-        let watchpoints = self.inner.hw_watchpoints()?;
-        let unit_index = match watchpoints.iter().position(|&wp| wp == Some(address)) {
-            Some(unit_index) => unit_index,
-            None => watchpoints
-                .iter()
-                .position(|wp| wp.is_none())
-                .ok_or(WatchpointError::NoFreeUnit)?,
-        };
-        self.inner.set_hw_watchpoint(unit_index, address, access)
+        self.inner.set_hw_watchpoint(address, len, access)
     }
 
     /// Clear a hardware watchpoint
     ///
-    /// This function will try to clear the hardware watchpoint on `address`.
+    /// This function will try to clear the hardware watchpoint this session set on `address`.
     #[tracing::instrument(skip(self))]
     pub fn clear_hw_watchpoint(&mut self, address: u64) -> Result<(), Error> {
-        let unit_index = self
-            .inner
-            .hw_watchpoints()?
-            .iter()
-            .position(|&wp| wp == Some(address))
-            .ok_or(WatchpointError::NotFound(address))?;
-        self.inner.clear_hw_watchpoint(unit_index)
+        self.inner.clear_hw_watchpoint(address)
     }
 
     /// Clear all hardware watchpoints
     ///
-    /// This function will clear every hardware watchpoint configured on the target, whoever set it.
+    /// This function will clear every hardware watchpoint this session set.
     /// Also used as a helper function in [`Session::drop`](crate::session::Session).
     #[tracing::instrument(skip(self))]
     pub fn clear_all_hw_watchpoints(&mut self) -> Result<(), Error> {
         self.inner.clear_all_hw_watchpoints()
+    }
+
+    /// Disables every hardware watchpoint unit this session did not set, as a debugger
+    /// before it may have left them. Call it right after attach.
+    #[tracing::instrument(skip(self))]
+    pub fn wipe_hw_watchpoints(&mut self) -> Result<(), Error> {
+        self.inner.wipe_hw_watchpoints()
+    }
+
+    /// Returns the addresses of the watchpoints this session set whose unit matched at the
+    /// last halt the core read. Empty when the core runs, and on a halt with no watchpoint
+    /// match. With a breakpoint at the same time the halt reason stays a breakpoint, and
+    /// the matched watchpoints are listed here.
+    pub fn matched_hw_watchpoints(&self) -> Vec<u64> {
+        self.inner.matched_hw_watchpoints()
+    }
+
+    /// Turns the watchpoints this session set off while code the user did not ask to
+    /// watch runs, such as a flash routine. They are kept to write back. Returns whether
+    /// the session set any.
+    pub(crate) fn turn_off_hw_watchpoints(&mut self) -> bool {
+        self.inner.turn_off_hw_watchpoints()
+    }
+
+    /// Writes every watchpoint this session set back to its unit, for example after a
+    /// reset the session did not do. A watchpoint that cannot be written is logged, and the
+    /// next equal set writes it. The flasher calls it only on a halted core, as a match
+    /// would halt the flash routine.
+    pub fn write_back_hw_watchpoints(&mut self) {
+        self.inner.write_back_hw_watchpoints()
     }
 
     /// Returns the architecture of the core.
@@ -623,10 +670,6 @@ impl<'probe> Core<'probe> {
         self.inner.floating_point_register_count()
     }
 
-    pub(crate) fn reset_catch_set(&mut self) -> Result<(), Error> {
-        self.inner.reset_catch_set()
-    }
-
     pub(crate) fn reset_catch_clear(&mut self) -> Result<(), Error> {
         self.inner.reset_catch_clear()
     }
@@ -657,90 +700,12 @@ impl<'probe> Core<'probe> {
 }
 
 impl CoreInterface for Core<'_> {
-    fn wait_for_core_halted(&mut self, timeout: Duration) -> Result<(), Error> {
-        self.wait_for_core_halted(timeout)
-    }
-
-    fn core_halted(&mut self) -> Result<bool, Error> {
-        self.core_halted()
-    }
-
-    fn status(&mut self) -> Result<CoreStatus, Error> {
-        self.status()
-    }
-
-    fn halt(&mut self, timeout: Duration) -> Result<CoreInformation, Error> {
-        self.halt(timeout)
-    }
-
-    fn run(&mut self) -> Result<(), Error> {
-        self.run()
-    }
-
-    fn reset(&mut self) -> Result<(), Error> {
-        self.reset()
-    }
-
-    fn reset_and_halt(&mut self, timeout: Duration) -> Result<CoreInformation, Error> {
-        self.reset_and_halt(timeout)
-    }
-
-    fn step(&mut self) -> Result<CoreInformation, Error> {
-        self.step()
-    }
-
     fn read_core_reg(&mut self, address: RegisterId) -> Result<RegisterValue, Error> {
         self.read_core_reg(address)
     }
 
     fn write_core_reg(&mut self, address: RegisterId, value: RegisterValue) -> Result<(), Error> {
         self.write_core_reg(address, value)
-    }
-
-    fn available_breakpoint_units(&mut self) -> Result<u32, Error> {
-        self.available_breakpoint_units()
-    }
-
-    fn hw_breakpoints(&mut self) -> Result<Vec<Option<u64>>, Error> {
-        self.inner.hw_breakpoints()
-    }
-
-    fn enable_breakpoints(&mut self, state: bool) -> Result<(), Error> {
-        self.enable_breakpoints(state)
-    }
-
-    fn set_hw_breakpoint(&mut self, unit_index: usize, addr: u64) -> Result<(), Error> {
-        self.set_hw_breakpoint_unit(unit_index, addr)
-    }
-
-    fn clear_hw_breakpoint(&mut self, unit_index: usize) -> Result<(), Error> {
-        self.inner.clear_hw_breakpoint(unit_index)?;
-        Ok(())
-    }
-
-    fn available_watchpoint_units(&mut self) -> Result<u32, Error> {
-        self.inner.available_watchpoint_units()
-    }
-
-    fn hw_watchpoints(&mut self) -> Result<Vec<Option<u64>>, Error> {
-        self.inner.hw_watchpoints()
-    }
-
-    fn set_hw_watchpoint(
-        &mut self,
-        unit_index: usize,
-        addr: u64,
-        access: WatchpointAccess,
-    ) -> Result<(), Error> {
-        self.inner.set_hw_watchpoint(unit_index, addr, access)
-    }
-
-    fn clear_hw_watchpoint(&mut self, unit_index: usize) -> Result<(), Error> {
-        self.inner.clear_hw_watchpoint(unit_index)
-    }
-
-    fn clear_all_hw_watchpoints(&mut self) -> Result<(), Error> {
-        self.inner.clear_all_hw_watchpoints()
     }
 
     fn registers(&self) -> &'static CoreRegisters {
@@ -761,10 +726,6 @@ impl CoreInterface for Core<'_> {
 
     fn return_address(&self) -> &'static CoreRegister {
         self.return_address()
-    }
-
-    fn hw_breakpoints_enabled(&self) -> bool {
-        self.inner.hw_breakpoints_enabled()
     }
 
     fn architecture(&self) -> Architecture {
@@ -793,99 +754,11 @@ impl CoreInterface for Core<'_> {
         self.floating_point_register_count()
     }
 
-    fn reset_catch_set(&mut self) -> Result<(), Error> {
-        self.reset_catch_set()
-    }
-
-    fn reset_catch_clear(&mut self) -> Result<(), Error> {
-        self.reset_catch_clear()
-    }
-
-    fn debug_core_stop(&mut self) -> Result<(), Error> {
-        self.debug_core_stop()
-    }
-
     fn is_64_bit(&self) -> bool {
         self.is_64_bit()
     }
 
     fn spill_registers(&mut self) -> Result<(), Error> {
         self.spill_registers()
-    }
-}
-
-pub enum ResolvedCoreOptions {
-    Arm {
-        sequence: Arc<dyn ArmDebugSequence>,
-        options: ArmCoreAccessOptions,
-    },
-    Riscv {
-        sequence: Arc<dyn RiscvDebugSequence>,
-        options: RiscvCoreAccessOptions,
-    },
-    Xtensa {
-        sequence: Arc<dyn XtensaDebugSequence>,
-        options: XtensaCoreAccessOptions,
-    },
-}
-
-impl ResolvedCoreOptions {
-    fn new(target: &Target, options: CoreAccessOptions) -> Self {
-        // When the target's debug_sequence doesn't match this core's architecture (e.g.
-        // RP235x_riscv where the vendor returns Arm(Rp235x) for the family), use the default
-        // sequence for this core's architecture so attach still works.
-        match options {
-            CoreAccessOptions::Arm(options) => {
-                let sequence = match &target.debug_sequence {
-                    DebugSequence::Arm(s) => s.clone(),
-                    _ => DefaultArmSequence::create(),
-                };
-                Self::Arm { sequence, options }
-            }
-            CoreAccessOptions::Riscv(options) => {
-                let sequence = match &target.debug_sequence {
-                    DebugSequence::Riscv(s) => s.clone(),
-                    _ => DefaultRiscvSequence::create(),
-                };
-                Self::Riscv { sequence, options }
-            }
-            CoreAccessOptions::Xtensa(options) => {
-                let sequence = match &target.debug_sequence {
-                    DebugSequence::Xtensa(s) => s.clone(),
-                    _ => DefaultXtensaSequence::create(),
-                };
-                Self::Xtensa { sequence, options }
-            }
-        }
-    }
-
-    fn jtag_tap_index(&self) -> usize {
-        match self {
-            Self::Arm { options, .. } => options.jtag_tap.unwrap_or(0),
-            Self::Riscv { options, .. } => options.jtag_tap.unwrap_or(0),
-            Self::Xtensa { options, .. } => options.jtag_tap.unwrap_or(0),
-        }
-    }
-}
-
-impl std::fmt::Debug for ResolvedCoreOptions {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Arm { options, .. } => f
-                .debug_struct("Arm")
-                .field("sequence", &"<ArmDebugSequence>")
-                .field("options", options)
-                .finish(),
-            Self::Riscv { options, .. } => f
-                .debug_struct("Riscv")
-                .field("sequence", &"<RiscvDebugSequence>")
-                .field("options", options)
-                .finish(),
-            Self::Xtensa { options, .. } => f
-                .debug_struct("Xtensa")
-                .field("sequence", &"<XtensaDebugSequence>")
-                .field("options", options)
-                .finish(),
-        }
     }
 }

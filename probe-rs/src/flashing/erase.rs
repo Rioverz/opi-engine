@@ -5,7 +5,7 @@ use probe_rs_target::{MemoryRange, MemoryRegion, NvmRegion, SectorInfo};
 use crate::Session;
 use crate::flashing::keep_core::{cores_to_keep, with_cores_kept};
 use crate::flashing::progress::ProgressOperation;
-use crate::flashing::{DownloadOptions, FlashError, FlashLoader, flasher::Flasher};
+use crate::flashing::{DownloadOptions, FlashError, FlashLoader, TargetEffects, flasher::Flasher};
 use crate::flashing::{FlashLayout, FlashSector};
 use crate::memory::MemoryInterface;
 
@@ -60,6 +60,26 @@ pub fn erase_all_with_options(
     session: &mut Session,
     progress: &mut FlashProgress<'_>,
     options: EraseOptions,
+) -> Result<(), FlashError> {
+    erase_all_with(session, progress, options, &mut TargetEffects::default())
+}
+
+/// Mass-erase all nonvolatile memory, and return what the erase did to the target.
+pub fn erase_all_reporting(
+    session: &mut Session,
+    progress: &mut FlashProgress<'_>,
+    options: EraseOptions,
+) -> (Result<(), FlashError>, TargetEffects) {
+    let mut effects = TargetEffects::default();
+    let result = erase_all_with(session, progress, options, &mut effects);
+    (result, effects)
+}
+
+fn erase_all_with(
+    session: &mut Session,
+    progress: &mut FlashProgress<'_>,
+    options: EraseOptions,
+    effects: &mut TargetEffects,
 ) -> Result<(), FlashError> {
     tracing::debug!("Erasing all...");
     let read_flasher_rtt = options.read_flasher_rtt;
@@ -188,11 +208,23 @@ pub fn erase_all_with_options(
             sequence_erases_whole_chip,
         )?;
         return with_cores_kept(session, cores, |session| {
-            erase_all_flashers(session, progress, algos, sequence_erases_whole_chip)
+            erase_all_flashers(
+                session,
+                progress,
+                algos,
+                sequence_erases_whole_chip,
+                effects,
+            )
         });
     }
 
-    erase_all_flashers(session, progress, algos, sequence_erases_whole_chip)
+    erase_all_flashers(
+        session,
+        progress,
+        algos,
+        sequence_erases_whole_chip,
+        effects,
+    )
 }
 
 fn erase_all_flashers(
@@ -200,6 +232,7 @@ fn erase_all_flashers(
     progress: &mut FlashProgress<'_>,
     algos: Vec<FlasherWithRegions>,
     sequence_erases_whole_chip: bool,
+    effects: &mut TargetEffects,
 ) -> Result<(), FlashError> {
     let mut chip_erased = false;
 
@@ -214,7 +247,9 @@ fn erase_all_flashers(
             }
 
             tracing::debug!("     -- chip erase supported, doing it.");
-            flasher.run_erase_all(session, progress)?;
+            let result = flasher.run_erase_all(session, progress);
+            effects.join(flasher.take_effects());
+            result?;
             chip_erased = true;
         } else {
             tracing::debug!("     -- chip erase not supported, erasing by sector.");
@@ -230,7 +265,9 @@ fn erase_all_flashers(
                 })
                 .collect::<Vec<_>>();
 
-            erase_sectors(&mut flasher, session, progress, &sectors)?;
+            let result = erase_sectors(&mut flasher, session, progress, &sectors);
+            effects.join(flasher.take_effects());
+            result?;
         }
     }
 
@@ -312,6 +349,46 @@ pub fn erase_with_options(
     address_end: u64,
     options: EraseOptions,
 ) -> Result<(), FlashError> {
+    erase_with(
+        session,
+        progress,
+        address_start..address_end,
+        options,
+        &mut TargetEffects::default(),
+    )
+}
+
+/// Erases the flash that covers an address range, and returns what the erase did to the
+/// target.
+pub fn erase_reporting(
+    session: &mut Session,
+    progress: &mut FlashProgress<'_>,
+    address_start: u64,
+    address_end: u64,
+    options: EraseOptions,
+) -> (Result<(), FlashError>, TargetEffects) {
+    let mut effects = TargetEffects::default();
+    let result = erase_with(
+        session,
+        progress,
+        address_start..address_end,
+        options,
+        &mut effects,
+    );
+    (result, effects)
+}
+
+fn erase_with(
+    session: &mut Session,
+    progress: &mut FlashProgress<'_>,
+    range: std::ops::Range<u64>,
+    options: EraseOptions,
+    effects: &mut TargetEffects,
+) -> Result<(), FlashError> {
+    let std::ops::Range {
+        start: address_start,
+        end: address_end,
+    } = range;
     let EraseOptions {
         restore,
         read_flasher_rtt,
@@ -396,6 +473,7 @@ pub fn erase_with_options(
                 restore,
                 read_flasher_rtt,
                 address_start..address_end,
+                effects,
             )
         });
     }
@@ -407,6 +485,7 @@ pub fn erase_with_options(
         restore,
         read_flasher_rtt,
         address_start..address_end,
+        effects,
     )
 }
 
@@ -417,24 +496,29 @@ fn erase_flashers(
     restore: bool,
     read_flasher_rtt: bool,
     address_range: std::ops::Range<u64>,
+    effects: &mut TargetEffects,
 ) -> Result<(), FlashError> {
     for (mut flasher, core_index, sectors) in flashers {
         tracing::debug!("Erasing with algorithm: {}", flasher.flash_algorithm().name);
 
         let restore_data = if restore {
-            read_restore_data(
+            let result = read_restore_data(
                 &mut flasher,
                 session,
                 core_index,
                 &sectors,
                 address_range.start,
                 address_range.end,
-            )?
+            );
+            effects.join(flasher.take_effects());
+            result?
         } else {
             Vec::new()
         };
 
-        erase_sectors(&mut flasher, session, progress, &sectors)?;
+        let result = erase_sectors(&mut flasher, session, progress, &sectors);
+        effects.join(flasher.take_effects());
+        result?;
 
         if !restore_data.is_empty() {
             let mut loader = session.target().flash_loader();
@@ -443,13 +527,15 @@ fn erase_flashers(
                 loader.add_data(*address, data)?;
             }
 
-            loader.commit(
+            let (result, commit_effects) = loader.commit_reporting(
                 session,
                 DownloadOptions {
                     skip_erase: true,
                     ..Default::default()
                 },
-            )?;
+            );
+            effects.join(commit_effects);
+            result?;
         }
     }
 
@@ -565,12 +651,29 @@ pub fn run_blank_check(
         tracing::debug!("     -- using algorithm: {}", algo.name);
     }
 
+    // Ranges whose algorithm has no `BlankCheck` function. The compare methods of a download
+    // check them, which also works on flash that the core cannot read.
+    let mut loader = session.target().flash_loader();
+    loader.read_rtt_output(read_flasher_rtt);
+    let mut compare = false;
+
     for ((algo_name, core_name), regions) in algos {
         tracing::debug!("Blank-checking with algorithm: {}", algo_name);
 
         // This can't fail, algo_name comes from the target.
         let algo = session.target().flash_algorithm_by_name(&algo_name);
         let algo = algo.unwrap();
+
+        if algo.pc_blank_check.is_none() {
+            let erased = algo.flash_properties.erased_byte_value;
+            for region in &regions {
+                let start = address_start.max(region.range.start);
+                let end = address_end.min(region.range.end);
+                loader.add_data(start, &vec![erased; (end - start) as usize])?;
+            }
+            compare = true;
+            continue;
+        }
 
         let core_index = session.target().core_index_by_name(&core_name).unwrap();
         let mut flasher = Flasher::new(session.target(), core_index, algo)?;
@@ -605,6 +708,17 @@ pub fn run_blank_check(
             }
             Ok(())
         })?;
+    }
+
+    if compare {
+        match loader.verify(session, progress) {
+            Err(FlashError::Verify) => {
+                return Err(FlashError::ChipEraseFailed {
+                    source: "Not all sectors were erased".into(),
+                });
+            }
+            result => result?,
+        }
     }
 
     Ok(())

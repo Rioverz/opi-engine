@@ -1,1 +1,1 @@
-A MemManage fault now names its cause, such as a data access violation and its address, in the exception handler frame. Before, it read "Unknown", or gave a UsageFault cause when a UsageFault bit was also set.
+Fixed ARMv7-M and ARMv8-M stack traces that showed the cause of a MemManage fault as unknown.

@@ -337,7 +337,10 @@ impl RiscvDebugSequence for ESP32P4 {
         // System reset, ported from OpenOCD.
 
         interface.halt(timeout)?;
-        interface.write_dm_register(Sbcs(0x48000))?;
+        // `0x447000` selects a 32-bit system-bus access and clears the sticky `sbbusyerror`
+        // and `sberror`, which block the writes. The bus silently drops a write while
+        // `sbreadondata` is set.
+        interface.write_dm_register(Sbcs(0x447000))?;
 
         // Unstall both CPUs
         // HAL_FORCE_MODIFY_U32_REG_FIELD(PMU.cpu_sw_stall, hpcore*_stall_code, 0xFF);
@@ -354,13 +357,21 @@ impl RiscvDebugSequence for ESP32P4 {
 
         // Writing LP_SYS_SYS_CTRL_REG causes the System Reset
         // System Reset: resets the whole digital system, including the LP system.
-        interface.write_dm_register(Sbaddress0(0x50110008))?;
-        // Set (LP_SYS_SYS_SW_RST|LP_SYS_DIG_FIB|LP_SYS_ANA_FIB|LP_SYS_LP_FIB_SEL)
-        interface.write_dm_register(Sbdata0(0x1fffc7fa))?;
+        // Read original LP_SYS_SYS_CTRL_REG so we don't clobber
+        // LP_SYS_DIG_FIB | LP_SYS_ANA_FIB | LP_SYS_LP_FIB_SEL.
+        const LP_SYS_SYS_CTRL_REG: u32 = 0x5011_0008;
+        const LP_SYS_SYS_SW_RST: u32 = 1 << 1;
+        interface.write_dm_register(Sbcs(0x547000))?;
+        interface.write_dm_register(Sbaddress0(LP_SYS_SYS_CTRL_REG))?;
+        let reg_val = interface.read_dm_register::<Sbdata0>()?.0;
+
+        interface.write_dm_register(Sbcs(0x447000))?;
+        interface.write_dm_register(Sbaddress0(LP_SYS_SYS_CTRL_REG))?;
+        interface.write_dm_register(Sbdata0(reg_val | LP_SYS_SYS_SW_RST))?;
 
         // Force on the clock, bypassing the clock gating for all peripherals
         interface.write_dm_register(Sbaddress0(0x500e60b4))?;
-        interface.write_dm_register(Sbdata0(0x3FFFF))?;
+        interface.write_dm_register(Sbdata0(0xFFFF_FFFF))?;
 
         std::thread::sleep(Duration::from_millis(10));
 

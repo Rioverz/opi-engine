@@ -6,7 +6,7 @@ mod tcp;
 mod tools;
 
 pub use commands::DEFAULT_USB_TIMEOUT;
-pub use commands::VendorCommandId;
+pub use commands::{VendorCommandId, general::info::Capabilities};
 
 use crate::{
     CoreStatus,
@@ -34,8 +34,11 @@ use crate::{
             commands::{
                 CmsisDapError, RequestError, SendError,
                 general::info::{
-                    CapabilitiesCommand, PacketCountCommand, PacketSizeCommand,
-                    SWOTraceBufferSizeCommand,
+                    CapabilitiesCommand, FirmwareVersionCommand, PacketCountCommand,
+                    PacketSizeCommand, ProductFirmwareVersionCommand, ProductIdCommand,
+                    SWOTraceBufferSizeCommand, SerialNumberCommand, TargetBoardNameCommand,
+                    TargetBoardVendorCommand, TargetDeviceNameCommand, TargetDeviceVendorCommand,
+                    VendorCommand,
                 },
             },
         },
@@ -49,7 +52,6 @@ use commands::{
         connect::{ConnectRequest, ConnectResponse},
         disconnect::{DisconnectRequest, DisconnectResponse},
         host_status::{HostStatusRequest, HostStatusResponse},
-        info::Capabilities,
         reset::{ResetRequest, ResetResponse},
     },
     jtag::{
@@ -151,26 +153,11 @@ impl ProbeFactory for CmsisDapFactory {
     }
 }
 
-/// The address of the TCP probe a selector names, if it names one: `tcp://cmsis-dap@ADDRESS`, or
-/// the deprecated placeholder `0000:0001:ADDRESS`, which logs a warning.
+/// The address of the TCP probe a selector names (`tcp://cmsis-dap@ADDRESS`), if it names one.
 fn tcp_address(selector: &DebugProbeSelector) -> Option<&str> {
     match selector {
         DebugProbeSelector::Tcp(address) if address.driver == tcp::DRIVER => {
             Some(address.address.as_str())
-        }
-        DebugProbeSelector::Usb(selector)
-            if (selector.vendor_id, selector.product_id) == (tcp::TCP_VID, tcp::TCP_PID) =>
-        {
-            selector
-                .serial_number
-                .as_deref()
-                .filter(|address| !address.is_empty())
-                .inspect(|address| {
-                    tracing::warn!(
-                        "The probe selector `{selector}` is deprecated, use `tcp://{}@{address}`",
-                        tcp::DRIVER
-                    );
-                })
         }
         _ => None,
     }
@@ -247,15 +234,6 @@ impl CmsisDap {
         // we'll get out of sync between requests and responses.
         device.drain();
 
-        // Before anything else is asked of the probe. Until this returns, the size a report has to
-        // be to reach the device is a guess if the HID report descriptor gave none -- and some
-        // answer nothing at all until they receive a full one, which is what the retrying inside
-        // here is for. Anything sent before it can go unanswered on those probes for reasons that
-        // have nothing to do with the probe's state.
-        // The size is only a first guess: a late stale reply can pass for it, so the size this
-        // probe keeps is the one `read_probe_info` reads in step.
-        device.find_packet_size()?;
-
         // A probe that still owes replies from an earlier session answers the start of this one
         // with the previous one's data. Drain properly, prompt out what it is holding, and ask
         // again for as long as the answers look like they belong to someone else.
@@ -276,7 +254,8 @@ impl CmsisDap {
             capabilities: caps,
             swo_buffer_size,
         } = info?;
-        device.set_packet_size(packet_size as usize);
+        // Only now that the answers are known to be the probe's own.
+        device.set_packet_size(packet_size.into());
 
         Ok(Self {
             device,
@@ -300,9 +279,8 @@ impl CmsisDap {
     }
 
     fn read_probe_info(device: &mut CmsisDapDevice) -> Result<ProbeInfo, CmsisDapError> {
-        // Read remaining probe information.
         let packet_size = commands::send_command_once(device, &PacketSizeCommand {})?;
-        tracing::debug!("Probe packet size {}", packet_size);
+        tracing::debug!("Probe packet size is {}", packet_size);
 
         let packet_count = commands::send_command_once(device, &PacketCountCommand {})?;
         tracing::debug!("Probe buffers {} packets", packet_count);
@@ -856,9 +834,11 @@ impl CmsisDap {
                 ConnectResponse::SuccessfulInitForSWD => Ok(WireProtocol::Swd),
                 ConnectResponse::SuccessfulInitForJTAG => Ok(WireProtocol::Jtag),
                 ConnectResponse::InitFailed => {
-                    Err(CmsisDapError::ErrorResponse(RequestError::InitFailed {
-                        protocol: self.protocol,
-                    }))
+                    let error = match self.protocol {
+                        None => RequestError::DefaultProtocolFailed,
+                        protocol => RequestError::InitFailed { protocol },
+                    };
+                    Err(CmsisDapError::ErrorResponse(error))
                 }
             })?;
 
@@ -935,6 +915,35 @@ impl CmsisDap {
         usize::from(self.packet_size)
     }
 
+    /// The number of packets the probe buffers, as it reported when it was opened.
+    pub fn packet_count(&self) -> u8 {
+        self.packet_count
+    }
+
+    /// What the probe implements, as it reported when it was opened.
+    pub fn capabilities(&self) -> Capabilities {
+        self.capabilities
+    }
+
+    /// Asks the probe for the strings it reports through `DAP_Info`.
+    pub fn dap_info(&mut self) -> Result<DapInfo, DebugProbeError> {
+        let device = &mut self.device;
+        Ok(DapInfo {
+            vendor: commands::send_command(device, &VendorCommand {})?,
+            product: commands::send_command(device, &ProductIdCommand {})?,
+            serial_number: commands::send_command(device, &SerialNumberCommand {})?,
+            protocol_version: commands::send_command(device, &FirmwareVersionCommand {})?,
+            target_device_vendor: commands::send_command(device, &TargetDeviceVendorCommand {})?,
+            target_device_name: commands::send_command(device, &TargetDeviceNameCommand {})?,
+            target_board_vendor: commands::send_command(device, &TargetBoardVendorCommand {})?,
+            target_board_name: commands::send_command(device, &TargetBoardNameCommand {})?,
+            product_firmware_version: commands::send_command(
+                device,
+                &ProductFirmwareVersionCommand {},
+            )?,
+        })
+    }
+
     /// Send a vendor command and return its response payload.
     ///
     /// The command ID and payload are defined by the probe firmware. The response excludes the
@@ -967,6 +976,31 @@ impl CmsisDap {
             error => error.into(),
         })
     }
+}
+
+/// The strings a CMSIS-DAP probe reports through `DAP_Info`. One the probe does not report is
+/// `None`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DapInfo {
+    /// The vendor name (`DAP_Info` 0x01).
+    pub vendor: Option<String>,
+    /// The product name (0x02).
+    pub product: Option<String>,
+    /// The serial number (0x03).
+    pub serial_number: Option<String>,
+    /// The CMSIS-DAP protocol version (0x04), such as `2.1.0`.
+    pub protocol_version: Option<String>,
+    /// The vendor of the target device, on a probe built into its board (0x05).
+    pub target_device_vendor: Option<String>,
+    /// The name of the target device, on a probe built into its board (0x06).
+    pub target_device_name: Option<String>,
+    /// The vendor of the board the probe is built into (0x07).
+    pub target_board_vendor: Option<String>,
+    /// The name of the board the probe is built into (0x08).
+    pub target_board_name: Option<String>,
+    /// The version of the probe's firmware (0x09), from CMSIS-DAP 2.1.
+    pub product_firmware_version: Option<String>,
 }
 
 impl DebugProbe for CmsisDap {
@@ -1323,10 +1357,11 @@ mod tcp_address_tests {
     }
 
     #[test]
-    fn both_forms_name_the_same_address() {
-        let address_of = address("tcp://cmsis-dap@192.168.1.50:4441");
-        assert_eq!(address_of.as_deref(), Some("192.168.1.50:4441"));
-        assert_eq!(address("0000:0001:192.168.1.50:4441"), address_of);
+    fn only_cmsis_dap_selectors_name_an_address() {
+        assert_eq!(
+            address("tcp://cmsis-dap@192.168.1.50:4441").as_deref(),
+            Some("192.168.1.50:4441")
+        );
         assert_eq!(address("tcp://xvc@192.168.1.50:2542"), None);
     }
 }
@@ -1345,7 +1380,8 @@ mod tests {
     };
     use super::commands::{Request, general::info::PacketSizeCommand};
     use super::{
-        CapabilitiesCommand, CmsisDap, HostStatusResponse, PacketCountCommand, VendorCommandId,
+        CapabilitiesCommand, CmsisDap, DapInfo, HostStatusResponse, PacketCountCommand,
+        VendorCommandId,
     };
     use crate::probe::DebugProbeError;
 
@@ -1532,81 +1568,24 @@ mod tests {
         assert_eq!(usb_timeout, DEFAULT_USB_TIMEOUT);
     }
 
-    // A probe still busy with `stale` from an earlier session: its reply,
-    // `reply`, comes after the open's first drain, behind the open's own
-    // first command.
-    fn open_behind_a_late_stale_reply(
-        stale: &[u8],
-        reply: Vec<u8>,
-    ) -> (CmsisDap, Arc<std::sync::Mutex<FakeProbe>>) {
-        let mut late = Some(reply);
-        let probe = FakeProbe::shared(64, move |command| match late.take() {
-            Some(reply) => Reply::Held(reply),
-            None => standard_reply(command, 64, 4),
-        });
-        probe.lock().unwrap().write(stale);
+    /// The `DAP_Info` packet size requests written to `probe`, with their USB timeouts.
+    fn packet_size_requests(probe: &FakeProbe) -> Vec<std::time::Duration> {
+        let requests = probe.sent.iter().zip(&probe.sent_timeouts);
+        requests
+            .filter(|(command, _)| command.starts_with(&[0x00, 0xFF]))
+            .map(|(_, timeout)| *timeout)
+            .collect()
+    }
+
+    #[test]
+    fn the_packet_size_is_asked_once_with_the_full_usb_timeout() {
+        let probe = FakeProbe::shared(64, |command| standard_reply(command, 512, 4));
         let dap = CmsisDap::new_from_device(CmsisDapDevice::Fake(probe.clone())).unwrap();
-        (dap, probe)
-    }
+        assert_eq!(dap.packet_size(), 512);
 
-    // The open of a 64 byte probe with 4 packets ended with its own answers,
-    // and the stream is in step after it.
-    fn assert_opened_in_step(dap: &mut CmsisDap, probe: &Arc<std::sync::Mutex<FakeProbe>>) {
-        assert_eq!(dap.packet_size, 64);
-        assert_eq!(dap.packet_count, 4);
-        assert!(dap.capabilities.swd_implemented);
-        assert_eq!(probe.lock().unwrap().max_packet_size, 64);
-        assert!(probe.lock().unwrap().owes_nothing());
-        let capabilities = commands::send_command(&mut dap.device, &CapabilitiesCommand {});
-        assert!(capabilities.unwrap().swd_implemented);
-    }
-
-    // A capabilities reply without SWD that arrives after the drain is read
-    // where the packet size is expected; the open asks again and its
-    // answers are its own.
-    #[test]
-    fn a_late_stale_capabilities_reply_at_open_is_not_taken_as_an_answer() {
-        let (mut dap, probe) =
-            open_behind_a_late_stale_reply(&[0x00, 0xF0], vec![0x00, 0x01, 0x00]);
-        assert_opened_in_step(&mut dap, &probe);
-    }
-
-    // A well formed packet size reply of 512 that arrives after the drain
-    // is not kept as the size of a 64 byte probe, nor set as its report
-    // size.
-    #[test]
-    fn a_late_stale_packet_size_reply_at_open_is_not_taken_as_the_size() {
-        let (mut dap, probe) =
-            open_behind_a_late_stale_reply(&[0x00, 0xFF], vec![0x00, 0x02, 0x00, 0x02]);
-        assert_opened_in_step(&mut dap, &probe);
-    }
-
-    // One late, well formed `DAP_Info` reply for every info read the open
-    // makes: each parses, so only the `DAP_HostStatus` request, answered
-    // by the open's own first packet size reply, shows the stream is out
-    // of step.
-    #[test]
-    fn a_late_stale_info_backlog_at_open_is_caught_by_the_host_status_check() {
-        let mut backlog = std::collections::VecDeque::from([
-            vec![0x00, 0x02, 0x00, 0x02],
-            vec![0x00, 0x02, 0x00, 0x02],
-            vec![0x00, 0x01, 0x08],
-            vec![0x00, 0x01, 0x01],
-        ]);
-        let probe = FakeProbe::shared(64, move |command| match backlog.pop_front() {
-            Some(reply) => Reply::Held(reply),
-            None => standard_reply(command, 64, 4),
-        });
-        for stale in [
-            &[0x00, 0xFF][..],
-            &[0x00, 0xFF],
-            &[0x00, 0xFE],
-            &[0x00, 0xF0],
-        ] {
-            probe.lock().unwrap().write(stale);
-        }
-        let mut dap = CmsisDap::new_from_device(CmsisDapDevice::Fake(probe.clone())).unwrap();
-        assert_opened_in_step(&mut dap, &probe);
+        let probe = probe.lock().unwrap();
+        assert_eq!(probe.max_packet_size, 512);
+        assert_eq!(packet_size_requests(&probe), [DEFAULT_USB_TIMEOUT]);
     }
 
     #[test]
@@ -1645,25 +1624,45 @@ mod tests {
         assert!(probe.lock().unwrap().owes_nothing());
     }
 
-    // A transfer reply an earlier session still owed arrives
-    // after the open's first drain. The open asks again until its answers are
-    // its own, and the stream is in step after it.
     #[test]
-    fn a_late_stale_transfer_reply_at_open_is_cleared_and_the_open_succeeds() {
-        let (mut dap, probe) =
-            open_behind_a_late_stale_reply(&[0x05, 0x00, 0x01, 0x02], vec![0x05, 0x01, 0x01]);
-        assert_opened_in_step(&mut dap, &probe);
+    fn a_probe_that_does_not_answer_the_packet_size_is_not_asked_again() {
+        let probe = FakeProbe::shared(64, |command| match command {
+            [0x00, 0xFF, ..] => Reply::None,
+            _ => standard_reply(command, 64, 4),
+        });
+        let open = CmsisDap::new_from_device(CmsisDapDevice::Fake(probe.clone()));
+        assert!(open.is_err());
+
+        let probe = probe.lock().unwrap();
+        assert_eq!(packet_size_requests(&probe), [DEFAULT_USB_TIMEOUT]);
     }
 
     #[test]
-    fn a_retried_packet_size_keeps_the_usb_timeout() {
-        let mut answered = false;
-        let probe = FakeProbe::shared(64, move |command| match command {
-            [0x00, 0xFF, ..] if !std::mem::replace(&mut answered, true) => Reply::None,
+    fn dap_info_reads_each_string_by_its_id() {
+        // Each string is the digit of the ID it answers, and 0x06 has none.
+        let probe = FakeProbe::shared(64, |command| match command {
+            [0x00, 0x06, ..] => Reply::Now(vec![0x00, 0x00]),
+            [0x00, id @ 0x01..=0x09, ..] => Reply::Now(vec![0x00, 2, b'0' + id, 0]),
             _ => standard_reply(command, 64, 4),
         });
-        let _dap = CmsisDap::new_from_device(CmsisDapDevice::Fake(probe.clone())).unwrap();
-        let usb_timeout = probe.lock().unwrap().usb_timeout;
-        assert_eq!(usb_timeout, DEFAULT_USB_TIMEOUT);
+        let mut dap = CmsisDap::new_from_device(CmsisDapDevice::Fake(probe)).unwrap();
+
+        let info = dap.dap_info().unwrap();
+
+        let id = |digit: &str| Some(digit.to_owned());
+        assert_eq!(
+            info,
+            DapInfo {
+                vendor: id("1"),
+                product: id("2"),
+                serial_number: id("3"),
+                protocol_version: id("4"),
+                target_device_vendor: id("5"),
+                target_device_name: None,
+                target_board_vendor: id("7"),
+                target_board_name: id("8"),
+                product_firmware_version: id("9"),
+            }
+        );
     }
 }

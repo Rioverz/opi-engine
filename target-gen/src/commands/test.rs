@@ -9,8 +9,8 @@ use probe_rs::{
     MemoryInterface, Permissions, Session, SessionConfig,
     config::Registry,
     flashing::{
-        DownloadOptions, FlashLoader, FlashProgress, ProgressEvent, ProgressOperation, erase,
-        erase_all, run_blank_check,
+        DownloadOptions, FlashError, FlashLoader, FlashProgress, ProgressEvent, ProgressOperation,
+        erase, erase_all, run_blank_check,
     },
     probe::{DebugProbeSelector, WireProtocol, list::Lister},
 };
@@ -25,6 +25,7 @@ pub fn cmd_test(
     test_start_sector_address: Option<u64>,
     chip: Option<String>,
     name: Option<String>,
+    fixed_load_address: bool,
     probe: Option<DebugProbeSelector>,
     speed: Option<u32>,
     protocol: Option<WireProtocol>,
@@ -50,7 +51,7 @@ pub fn cmd_test(
 
     cmd_elf(
         target_artifact,
-        true,
+        fixed_load_address,
         Some(definition_export_path),
         true,
         name,
@@ -144,7 +145,6 @@ pub fn cmd_test(
     };
 
     let have_read = flash_algorithm.pc_read.is_some();
-    let have_verify = flash_algorithm.pc_verify.is_some();
 
     let flash_properties = &flash_algorithm.flash_properties;
     let start_address = flash_properties.address_range.start;
@@ -275,11 +275,23 @@ pub fn cmd_test(
     run_flash_download(&mut session, &mut loader, false)?;
     println!("{test}: Write done");
 
-    if have_verify {
-        println!("{test}: Verifying");
-        let mut progress = progress_callbacks();
-        loader.verify(&mut session, &mut progress)?;
-        println!("{test}: verification done");
+    // A verify uses the compare methods of a download: signatures, `Verify`, `ReadFlash` or core
+    // reads, whichever the algorithm supports.
+    println!("{test}: Verifying");
+    let mut progress = progress_callbacks();
+    loader.verify(&mut session, &mut progress)?;
+    println!("{test}: verification done");
+
+    println!("{test}: Verifying changed data ...");
+    let mut changed = data.clone();
+    changed[0] ^= 0xFF;
+    let mut changed_loader = session.target().flash_loader();
+    changed_loader.read_rtt_output(true);
+    changed_loader.add_data(test_start_sector_address + 1, &changed)?;
+    match changed_loader.verify(&mut session, &mut progress) {
+        Err(FlashError::Verify) => println!("{test}: Changed data detected OK"),
+        Ok(()) => return Err(anyhow!("The verify did not detect changed data")),
+        Err(error) => return Err(error.into()),
     }
 
     let mut readback = vec![0; data_size as usize];

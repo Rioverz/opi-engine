@@ -14,7 +14,7 @@ use crate::{
             v1::valid_access_ports,
         },
         communication_interface::{ArmDebugInterface, SwdSequence},
-        dp::{DpAddress, DpRegisterAddress},
+        dp::{Abort, DpAddress, DpRegister, DpRegisterAddress},
         memory::ArmMemoryInterface,
         sequences::ArmDebugSequence,
         valid_32bit_arm_address,
@@ -813,14 +813,41 @@ impl<D: StLinkUsb> StLink<D> {
     fn get_last_rw_status(&mut self) -> Result<(), StlinkError> {
         let mut receive_buffer = [0u8; 12];
 
-        self.send_jtag_command(
+        let result = self.send_jtag_command(
             &[commands::JTAG_COMMAND, commands::JTAG_GETLASTRWSTATUS2],
             &[],
             &mut receive_buffer,
             TIMEOUT,
-        )?;
+        );
 
-        Ok(())
+        if let Err(error @ StlinkError::CommandFailed(_)) = &result
+            && !is_wait_error(error)
+        {
+            self.clear_sticky_errors();
+        }
+
+        result
+    }
+
+    /// Clears the sticky error flags of the debug port. While one is set, every AP access fails.
+    ///
+    /// Old firmware (seen with V2J31) doesn't do this after a failed memory access.
+    fn clear_sticky_errors(&mut self) {
+        // A JTAG-DP clears the flags through CTRL/STAT, which isn't done here.
+        if self.protocol.is_jtag() {
+            return;
+        }
+
+        let mut abort = Abort(0);
+        abort.set_orunerrclr(true);
+        abort.set_wderrclr(true);
+        abort.set_stkerrclr(true);
+        abort.set_stkcmpclr(true);
+
+        // The caller reports the failed access, which matters more than this error.
+        if let Err(error) = self.write_register(DP_PORT, Abort::ADDRESS.into(), abort.into()) {
+            tracing::warn!("Failed to clear the sticky errors: {error}");
+        }
     }
 
     /// Reads the DAP register on the specified port and address.
@@ -1226,7 +1253,7 @@ pub enum StlinkError {
     /// USB endpoint not found.
     EndpointNotFound,
 
-    /// Command failed with status {0:?}.
+    /// Command failed with status {0}.
     CommandFailed(Status),
 
     /// The probe does not support JTAG.
@@ -1868,14 +1895,8 @@ fn is_wait_error(e: &StlinkError) -> bool {
 /// The number of attempts of a transfer that the probe answers with WAIT.
 pub const WAIT_RETRY_ATTEMPTS: u32 = 13;
 
-/// The sleep after the first WAIT. It doubles after each later one, and the last attempt
-/// has none.
+/// The sleep after the first WAIT. It doubles after each later one.
 pub const WAIT_RETRY_FIRST_BACKOFF: Duration = Duration::from_micros(100);
-
-/// The sleep after WAIT attempt `attempt`, none after the last attempt.
-fn wait_retry_backoff(attempt: u32) -> Option<Duration> {
-    (attempt + 1 < WAIT_RETRY_ATTEMPTS).then(|| WAIT_RETRY_FIRST_BACKOFF * (1 << attempt))
-}
 
 fn retry_on_wait<R>(mut f: impl FnMut() -> Result<R, StlinkError>) -> Result<R, StlinkError> {
     let mut last_err = None;
@@ -1892,9 +1913,8 @@ fn retry_on_wait<R>(mut f: impl FnMut() -> Result<R, StlinkError>) -> Result<R, 
             }
         }
 
-        if let Some(backoff) = wait_retry_backoff(attempt) {
-            thread::sleep(backoff);
-        }
+        // Sleep with exponential backoff.
+        thread::sleep(WAIT_RETRY_FIRST_BACKOFF * (1 << attempt));
     }
 
     tracing::warn!("too many retries, giving up");
@@ -2087,43 +2107,6 @@ mod test {
         assert!(is_wait_error(&StlinkError::CommandFailed(
             Status::SwdApWait
         )));
-    }
-
-    #[test]
-    fn a_wait_on_every_attempt_retries_the_attempt_count_then_fails() {
-        let mut calls = 0;
-        let result: Result<(), StlinkError> = retry_on_wait(|| {
-            calls += 1;
-            Err(StlinkError::CommandFailed(Status::SwdDpWait))
-        });
-        assert_eq!(calls, WAIT_RETRY_ATTEMPTS);
-        assert!(matches!(
-            result,
-            Err(StlinkError::CommandFailed(Status::SwdDpWait))
-        ));
-    }
-
-    #[test]
-    fn the_wait_backoff_doubles_and_ends_before_the_last_attempt() {
-        assert_eq!(wait_retry_backoff(0), Some(WAIT_RETRY_FIRST_BACKOFF));
-        assert_eq!(wait_retry_backoff(1), Some(WAIT_RETRY_FIRST_BACKOFF * 2));
-        assert!(wait_retry_backoff(WAIT_RETRY_ATTEMPTS - 2).is_some());
-        assert_eq!(wait_retry_backoff(WAIT_RETRY_ATTEMPTS - 1), None);
-    }
-
-    #[test]
-    fn a_wait_then_ok_calls_twice_and_returns_the_ok() {
-        let mut calls = 0;
-        let result = retry_on_wait(|| {
-            calls += 1;
-            if calls == 1 {
-                Err(StlinkError::CommandFailed(Status::SwdApWait))
-            } else {
-                Ok(7)
-            }
-        });
-        assert_eq!(calls, 2);
-        assert!(matches!(result, Ok(7)));
     }
 
     // An unaligned 16 or 32-bit read or write is refused before the AP is

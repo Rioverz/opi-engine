@@ -1,14 +1,15 @@
-use std::{any::Any, ops::DerefMut, panic::AssertUnwindSafe, sync::Arc};
 use std::{collections::HashMap, convert::Infallible, future::Future};
+use std::{ops::DerefMut, panic::AssertUnwindSafe, sync::Arc};
 
 use crate::rpc::debug_state::ServerDebugState;
-use crate::rpc::functions::file::{append_temp_file, create_temp_file};
+use crate::rpc::functions::file::{append_temp_file, create_temp_file, remove_temp_file};
 use crate::rpc::probe_broker::ProbeBroker;
 use crate::rpc::{
-    ConnectionState, Key, Session, SessionEntry, SessionState,
+    ConnectionState, HostReplies, Key, ObjectMarker, Session, SessionState, SharedTargetSerial,
     functions::{
         breakpoints::{resolve_source_breakpoints, resolve_source_locations},
         chip::{chip_info, list_families, load_chip_family},
+        core_dump::core_dump_default,
         core_ops::{
             core_clear_hw_bps, core_dump, core_enable_vc, core_halt, core_handle_semihosting,
             core_metadata, core_read_registers, core_run, core_set_hw_bps, core_status, core_step,
@@ -38,12 +39,12 @@ use crate::rpc::{
     },
 };
 use crate::util::probe_config::ConfiguredLister;
-use probe_rs_rpc::file::FileAccess;
-use probe_rs_rpc::semihosting_options::SemihostingOptions;
+use probe_rs_rpc::host_calls::HostReply;
 use probe_rs_rpc::transport::{
     MAX_REQUEST_LEN,
     memory::{WireRx, WireTx},
 };
+use probe_rs_rpc::{file::FileAccess, memory::ReadLimit};
 
 use anyhow::anyhow;
 use futures_util::FutureExt;
@@ -67,6 +68,7 @@ use tokio_util::sync::CancellationToken;
 
 pub mod breakpoints;
 pub mod chip;
+pub mod core_dump;
 pub mod core_ops;
 pub mod cores;
 pub mod debug_vars;
@@ -81,6 +83,7 @@ pub mod reset;
 pub mod rtt_client;
 pub mod stack_trace;
 pub mod test;
+pub mod write_queue;
 
 #[derive(Clone)]
 pub struct RpcSpawnContext {
@@ -153,7 +156,7 @@ impl RpcSpawnContext {
         self.state.shared_session(sessid)
     }
 
-    pub fn object_mut_blocking<M: crate::rpc::ObjectMarker>(
+    pub fn object_mut_blocking<M: ObjectMarker>(
         &self,
         key: Key<M>,
     ) -> impl DerefMut<Target = M::Object> + Send + use<M> {
@@ -164,8 +167,17 @@ impl RpcSpawnContext {
         self.state.token.clone()
     }
 
+    /// Returns the serial port to the target of a session.
+    pub fn target_serial(&self, sid: Key<Session>) -> Option<SharedTargetSerial> {
+        self.state.target_serial(sid)
+    }
+
     pub(crate) fn registry_blocking(&self) -> impl DerefMut<Target = Registry> + Send + use<> {
         self.state.registry.clone().blocking_lock_owned()
+    }
+
+    pub(crate) async fn registry(&self) -> impl DerefMut<Target = Registry> + Send + use<> {
+        self.state.registry.clone().lock_owned().await
     }
 
     pub(crate) fn probe_broker(&self) -> &Arc<ProbeBroker> {
@@ -176,25 +188,15 @@ impl RpcSpawnContext {
         Lister::with_lister(Box::new(ArcLister(self.lister.clone())))
     }
 
-    /// Returns the semihosting options of a request, or an error if they map paths and the
-    /// server does not give access to its files.
-    pub(crate) fn semihosting_options(
-        &self,
-        options: SemihostingOptions,
-    ) -> anyhow::Result<SemihostingOptions> {
-        if self.host_files == HostFiles::Deny && !options.mappings().is_empty() {
-            anyhow::bail!(
-                "This server does not give semihosting access to its files. \
-                Remove the semihosting file mappings."
-            );
-        }
-        Ok(options)
+    /// Returns the replies to host calls, if the call uses them.
+    pub(crate) fn host_replies(&self, host_calls: bool) -> anyhow::Result<Option<HostReplies>> {
+        host_calls.then(|| self.state.host_replies()).transpose()
     }
 
     pub(crate) async fn set_session(
         &self,
         session: probe_rs::Session,
-        target_serial: Option<crate::rpc::SharedTargetSerial>,
+        target_serial: Option<SharedTargetSerial>,
         lease: crate::rpc::probe_broker::ProbeLease,
     ) -> Key<Session> {
         self.state.set_session(session, target_serial, lease).await
@@ -234,23 +236,11 @@ impl LimitedLister {
             probe_access,
         }
     }
-
-    /// Whether the access list lets clients use the probe that `selector` selects. An entry
-    /// covers a probe as a selector would select it: `VID:PID` every serial number of that
-    /// probe, `tcp://DRIVER@ADDRESS` that one TCP probe.
-    fn is_allowed(&self, selector: &DebugProbeSelector) -> bool {
-        let covers = |entry: &DebugProbeSelector| entry.matches_selector(selector);
-        match &self.probe_access {
-            ProbeAccess::All => true,
-            ProbeAccess::Allow(allow) => allow.iter().any(covers),
-            ProbeAccess::Deny(deny) => !deny.iter().any(covers),
-        }
-    }
 }
 
 impl ProbeLister for LimitedLister {
     fn open(&self, selector: &DebugProbeSelector) -> Result<Probe, DebugProbeError> {
-        if !self.is_allowed(selector) {
+        if !self.probe_access.allows(selector) {
             return Err(DebugProbeError::ProbeCouldNotBeCreated(
                 ProbeCreationError::CouldNotOpen,
             ));
@@ -262,21 +252,96 @@ impl ProbeLister for LimitedLister {
         self.all_probes
             .list_with_access(selector)
             .into_iter()
-            .filter(|item| self.is_allowed(&DebugProbeSelector::from(&item.info)))
+            .filter(|item| {
+                self.probe_access
+                    .allows(&DebugProbeSelector::from(&item.info))
+            })
             .collect()
     }
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-//#[serde(rename_all = "snake_case", tag = "type", content = "probes")]
+/// The probes that a client may use.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ProbeAccess {
-    #[default]
+    /// Every probe, also probes at an address that the client chooses. Only for trusted clients.
     All,
-    /// Only the probes that these selectors select.
-    Allow(Vec<DebugProbeSelector>),
-    /// All probes except those that these selectors select.
-    Deny(Vec<DebugProbeSelector>),
+    /// Only the probes that these entries cover.
+    Allow(Vec<AllowEntry>),
+}
+
+impl ProbeAccess {
+    /// Whether the access list lets clients use the probe that `selector` selects. An entry
+    /// covers a probe as a selector would select it: `VID:PID` every serial number of that
+    /// probe, and each other selector the one probe that it names. `SCHEME://*` covers every
+    /// selector of the scheme.
+    pub(crate) fn allows(&self, selector: &DebugProbeSelector) -> bool {
+        match self {
+            ProbeAccess::All => true,
+            ProbeAccess::Allow(allow) => allow.iter().any(|entry| entry.covers(selector)),
+        }
+    }
+}
+
+/// An entry of an `allow` list: a probe selector, or `SCHEME://*` for every selector of a scheme.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub(crate) enum AllowEntry {
+    /// `usb://*`
+    AnyUsb,
+    /// `tcp://*`
+    AnyTcp,
+    /// `unix://*`
+    AnyUnix,
+    /// `dev://*`
+    AnyDevice,
+    Selector(DebugProbeSelector),
+}
+
+impl AllowEntry {
+    /// Whether the entry covers every probe that `selector` selects.
+    fn covers(&self, selector: &DebugProbeSelector) -> bool {
+        match self {
+            AllowEntry::AnyUsb => matches!(selector, DebugProbeSelector::Usb(_)),
+            AllowEntry::AnyTcp => matches!(selector, DebugProbeSelector::Tcp(_)),
+            AllowEntry::AnyUnix => matches!(selector, DebugProbeSelector::Unix(_)),
+            AllowEntry::AnyDevice => matches!(selector, DebugProbeSelector::Device(_)),
+            AllowEntry::Selector(entry) => entry.matches_selector(selector),
+        }
+    }
+}
+
+impl TryFrom<String> for AllowEntry {
+    type Error = String;
+
+    fn try_from(entry: String) -> Result<Self, Self::Error> {
+        match entry.as_str() {
+            "usb://*" => Ok(AllowEntry::AnyUsb),
+            "tcp://*" => Ok(AllowEntry::AnyTcp),
+            "unix://*" => Ok(AllowEntry::AnyUnix),
+            "dev://*" => Ok(AllowEntry::AnyDevice),
+            // As a selector, `dev://sifli@*` would silently cover nothing.
+            pattern if pattern.contains('*') => Err(format!(
+                "`{pattern}` is not supported: `*` can only stand for a whole scheme, as in `usb://*`"
+            )),
+            selector => match selector.parse() {
+                Ok(selector) => Ok(AllowEntry::Selector(selector)),
+                Err(error) => Err(format!("`{selector}`: {error}")),
+            },
+        }
+    }
+}
+
+impl From<AllowEntry> for String {
+    fn from(entry: AllowEntry) -> Self {
+        match entry {
+            AllowEntry::AnyUsb => "usb://*".to_owned(),
+            AllowEntry::AnyTcp => "tcp://*".to_owned(),
+            AllowEntry::AnyUnix => "unix://*".to_owned(),
+            AllowEntry::AnyDevice => "dev://*".to_owned(),
+            AllowEntry::Selector(selector) => selector.to_string(),
+        }
+    }
 }
 
 /// Access to the files of the server host.
@@ -286,6 +351,7 @@ pub(crate) enum HostFiles {
     Allow,
     /// The server accepts connections from other processes. A client must not access its files.
     /// It can use only the files that it uploaded.
+    #[cfg(any(test, feature = "remote"))]
     Deny,
 }
 
@@ -300,10 +366,11 @@ pub struct RpcContext {
     lister: Arc<dyn ProbeLister + Send + Sync>,
     probe_broker: Arc<ProbeBroker>,
     host_files: HostFiles,
+    max_read_size: u64,
 }
 
 fn check_file_access(state: &ConnectionState, host_files: HostFiles, path: &str) -> RpcResult<()> {
-    if host_files == HostFiles::Allow || state.is_upload(path) {
+    if host_files == HostFiles::Allow || state.uploads.contains(path) {
         Ok(())
     } else {
         Err(RpcError::from(format!(
@@ -313,6 +380,25 @@ fn check_file_access(state: &ConnectionState, host_files: HostFiles, path: &str)
 }
 
 impl FileAccess for RpcContext {
+    fn check(&self, path: &str) -> RpcResult<()> {
+        check_file_access(&self.state, self.host_files, path)
+    }
+}
+
+impl ReadLimit for RpcContext {
+    fn check_read_size(&self, size: u64) -> RpcResult<()> {
+        if size <= self.max_read_size {
+            Ok(())
+        } else {
+            Err(RpcError::from(format!(
+                "The request needs {size} bytes, but the `max_read_size` of the server is {} bytes",
+                self.max_read_size
+            )))
+        }
+    }
+}
+
+impl FileAccess for RpcSpawnContext {
     fn check(&self, path: &str) -> RpcResult<()> {
         check_file_access(&self.state, self.host_files, path)
     }
@@ -370,15 +456,16 @@ impl RpcContext {
             lister: Arc::new(ConfiguredLister::new(ArcLister(lister), configs)),
             probe_broker,
             host_files,
+            max_read_size: u64::MAX,
         }
+    }
+
+    pub(crate) fn max_read_size(&self) -> u64 {
+        self.max_read_size
     }
 
     pub fn set_sender(&mut self, sender: PostcardSender<WireTxImpl>) {
         self.sender = Some(sender);
-    }
-
-    pub(crate) fn add_upload(&self, path: String) {
-        self.state.add_upload(path);
     }
 
     pub async fn publish<T>(&self, seq_no: VarSeq, msg: &T::Message) -> anyhow::Result<()>
@@ -395,14 +482,14 @@ impl RpcContext {
             .map_err(|e| anyhow!("{e:?}"))
     }
 
-    pub async fn object_mut<M: crate::rpc::ObjectMarker>(
+    pub async fn object_mut<M: ObjectMarker>(
         &self,
         key: Key<M>,
     ) -> impl DerefMut<Target = M::Object> + Send + use<M> {
         self.state.object_mut(key).await
     }
 
-    pub async fn store_object<M: crate::rpc::ObjectMarker>(&mut self, obj: M::Object) -> Key<M> {
+    pub async fn store_object<M: ObjectMarker>(&mut self, obj: M::Object) -> Key<M> {
         self.state.store_object(obj).await
     }
 
@@ -410,15 +497,11 @@ impl RpcContext {
         &self,
         sid: Key<Session>,
     ) -> impl DerefMut<Target = probe_rs::Session> + Send + use<> {
-        let locked_cell = self.state.object_storage.lock().await.cell(sid);
-        let guard = locked_cell.obj.clone().lock_owned().await;
-        tokio::sync::OwnedMutexGuard::map(guard, |e: &mut (dyn Any + Send)| {
-            &mut e.downcast_mut::<SessionEntry>().unwrap().session
-        })
+        self.state.session(sid).await
     }
 
     /// Returns the serial port to the target of a session.
-    pub fn target_serial(&self, sid: Key<Session>) -> Option<crate::rpc::SharedTargetSerial> {
+    pub fn target_serial(&self, sid: Key<Session>) -> Option<SharedTargetSerial> {
         self.state.target_serial(sid)
     }
 
@@ -471,6 +554,43 @@ impl RpcContext {
             .run_blocking::<T, F, REQ, RESP>(request, task)
             .await
     }
+}
+
+/// The limits that a server sets for its clients.
+#[cfg(feature = "remote")]
+mod limits {
+    use super::RpcContext;
+
+    impl RpcContext {
+        /// Limits the memory that one request can read to `max_read_size` bytes.
+        pub fn with_max_read_size(mut self, max_read_size: u64) -> Self {
+            self.max_read_size = max_read_size;
+            self
+        }
+
+        /// Limits the uploaded files that the client can have on the server at a time to
+        /// `max_upload_size` bytes in total.
+        pub fn with_max_upload_size(mut self, max_upload_size: u64) -> Self {
+            self.state.uploads.max_size = max_upload_size;
+            self
+        }
+
+        /// Limits the uploaded files that the client can have on the server at a time to
+        /// `max_uploads` files.
+        pub fn with_max_uploads(mut self, max_uploads: usize) -> Self {
+            self.state.uploads.max_count = max_uploads;
+            self
+        }
+    }
+}
+
+async fn host_reply_handler(
+    ctx: &mut RpcContext,
+    _header: VarHeader,
+    reply: HostReply,
+    _sender: &PostcardSender<WireTxImpl>,
+) {
+    ctx.state.deliver_host_reply(reply);
 }
 
 async fn cancel_handler(
@@ -571,6 +691,7 @@ postcard_rpc::define_dispatch! {
 
         | CreateTempFileEndpoint           | async | create_temp_file           |
         | TempFileDataEndpoint             | async | append_temp_file           |
+        | RemoveTempFileEndpoint           | async | remove_temp_file           |
 
         | ListChipFamiliesEndpoint         | async | list_families              |
         | ChipInfoEndpoint                 | async | chip_info                  |
@@ -593,6 +714,7 @@ postcard_rpc::define_dispatch! {
         | CoreMetadataEndpoint             | async | core_metadata              |
         | CoreReadRegistersEndpoint        | async | core_read_registers        |
         | CoreDumpEndpoint                 | async | core_dump                  |
+        | CoreDumpDefaultEndpoint          | async | core_dump_default          |
         | HandleSemihostingEndpoint        | async | core_handle_semihosting    |
 
         | ReadMemory8Endpoint              | async | read_memory                |
@@ -613,6 +735,7 @@ postcard_rpc::define_dispatch! {
         | TopicTy                   | kind      | handler                       |
         | ----------                | ----      | -------                       |
         | CancelTopic               | async     | cancel_handler                |
+        | HostReplyTopic            | async     | host_reply_handler            |
     };
     topics_out: {
         list: TOPICS_OUT_LIST;
@@ -672,6 +795,14 @@ impl RpcApp {
         probe_broker: Arc<ProbeBroker>,
         host_files: HostFiles,
     ) -> (RpcServer, TxChannel, RxChannel) {
+        let context = RpcContext::with_lister(lister, probe_broker, host_files);
+        Self::create_server_with_context(depth, context)
+    }
+
+    pub fn create_server_with_context(
+        depth: usize,
+        context: RpcContext,
+    ) -> (RpcServer, TxChannel, RxChannel) {
         let client_to_server = channel::<Result<Vec<u8>, WireRxErrorKind>>(depth);
         let server_to_client = channel::<Vec<u8>>(depth);
 
@@ -681,10 +812,7 @@ impl RpcApp {
         let spawner = TokioSpawner::default();
         let handler_panicked = spawner.handler_panicked.clone();
 
-        let mut dispatcher = RpcApp::new(
-            RpcContext::with_lister(lister, probe_broker, host_files),
-            spawner,
-        );
+        let mut dispatcher = RpcApp::new(context, spawner);
         let vkk = dispatcher.min_key_len();
         dispatcher
             .context
@@ -750,24 +878,61 @@ pub(crate) mod convert {
 mod tests {
     use super::*;
     use postcard_rpc::header::VarKeyKind;
-    use probe_rs_rpc::{RttTopic, monitor::RttEvent};
+    use probe_rs_rpc::{RttTopic, host_calls::HostValue, monitor::RttEvent};
 
     #[test]
     fn access_lists_cover_probes_as_selectors_do() {
         let selector = |s: &str| s.parse::<DebugProbeSelector>().unwrap();
 
-        let allow = LimitedLister::new(ProbeAccess::Allow(vec![
-            selector("0483:3748"),
-            selector("tcp://cmsis-dap@host:4441"),
-        ]));
-        assert!(allow.is_allowed(&selector("0483:3748:ABC")));
-        assert!(!allow.is_allowed(&selector("0483:374b:ABC")));
-        assert!(allow.is_allowed(&selector("tcp://cmsis-dap@host:4441")));
-        assert!(!allow.is_allowed(&selector("tcp://xvc@host:4441")));
+        let allow = ProbeAccess::Allow(vec![
+            AllowEntry::Selector(selector("0483:3748")),
+            AllowEntry::Selector(selector("tcp://cmsis-dap@host:4441")),
+            AllowEntry::Selector(selector("dev://spidev@/dev/spidev0.0")),
+            AllowEntry::Selector(selector("0403:6010-1")),
+        ]);
+        assert!(allow.allows(&selector("0483:3748:ABC")));
+        assert!(!allow.allows(&selector("0483:374b:ABC")));
+        assert!(allow.allows(&selector("tcp://cmsis-dap@host:4441")));
+        assert!(!allow.allows(&selector("tcp://xvc@host:4441")));
+        assert!(allow.allows(&selector("dev://spidev@/dev/spidev0.0")));
+        assert!(!allow.allows(&selector("dev://spidev@/dev/spidev0.1")));
+        assert!(allow.allows(&selector("0403:6010-1:A")));
+        assert!(!allow.allows(&selector("0403:6010:A")));
+    }
 
-        let deny = LimitedLister::new(ProbeAccess::Deny(vec![selector("0483:3748:ABC")]));
-        assert!(!deny.is_allowed(&selector("0483:3748:ABC")));
-        assert!(deny.is_allowed(&selector("0483:3748:DEF")));
+    #[test]
+    fn a_scheme_wildcard_covers_only_its_scheme() {
+        let schemes = [
+            ("usb://*", "0483:3748:ABC"),
+            ("tcp://*", "tcp://cmsis-dap@host:4441"),
+            ("unix://*", "unix://glasgow@/run/glasgow.sock"),
+            ("dev://*", "dev://spidev@/dev/spidev0.0"),
+        ];
+
+        for (wildcard, _) in schemes {
+            let entry = AllowEntry::try_from(wildcard.to_owned()).unwrap();
+            assert_eq!(String::from(entry.clone()), wildcard);
+
+            let access = ProbeAccess::Allow(vec![entry]);
+            for (scheme, selector) in schemes {
+                let allowed = access.allows(&selector.parse().unwrap());
+                assert_eq!(allowed, scheme == wildcard, "{wildcard} and {selector}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wildcard_stands_only_for_a_whole_scheme() {
+        for entry in [
+            "*",
+            "usb://0483:*",
+            "0483:3748:*",
+            "dev://sifli@*",
+            "tcp://*@host",
+        ] {
+            assert!(AllowEntry::try_from(entry.to_owned()).is_err(), "{entry}");
+        }
+        assert!("usb://*".parse::<DebugProbeSelector>().is_err());
     }
 
     #[tokio::test]
@@ -807,27 +972,6 @@ mod tests {
         assert_eq!(frames.await.unwrap(), EVENTS);
     }
 
-    fn context_with_host_files(host_files: HostFiles) -> RpcSpawnContext {
-        let (wire_tx, _) = channel::<Vec<u8>>(1);
-        RpcSpawnContext {
-            state: ConnectionState::new(),
-            sender: PostcardSender::new(WireTx::new(wire_tx), VarKeyKind::Key4),
-            probe_broker: Arc::new(ProbeBroker::new()),
-            lister: Arc::new(LimitedLister::new(ProbeAccess::All)),
-            host_files,
-        }
-    }
-
-    #[test]
-    fn remote_server_opens_only_uploads() {
-        let state = ConnectionState::new();
-        state.add_upload("/tmp/upload".to_owned());
-
-        assert!(check_file_access(&state, HostFiles::Deny, "/tmp/upload").is_ok());
-        assert!(check_file_access(&state, HostFiles::Deny, "/etc/passwd").is_err());
-        assert!(check_file_access(&state, HostFiles::Allow, "/etc/passwd").is_ok());
-    }
-
     #[cfg(feature = "remote")]
     mod uploads {
         use super::*;
@@ -838,7 +982,7 @@ mod tests {
         use probe_rs_rpc::{
             Key, ListChipFamiliesEndpoint,
             debug_vars::LoadSvdRequest,
-            file::ServerPath,
+            file::{AppendFileRequest, RemoveFileRequest, ServerPath, TempFile},
             flash::BuildRequest,
             format::FormatOptions,
             stack_trace::{LoadDebugInfoRequest, TakeStackTraceRequest},
@@ -872,6 +1016,36 @@ mod tests {
             )
         }
 
+        #[test]
+        fn remote_server_opens_only_uploads() {
+            let state = ConnectionState::new();
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let path = file.path().display().to_string();
+            state.uploads.add(file).unwrap();
+
+            assert!(check_file_access(&state, HostFiles::Deny, &path).is_ok());
+            assert!(check_file_access(&state, HostFiles::Deny, "/etc/passwd").is_err());
+            assert!(check_file_access(&state, HostFiles::Allow, "/etc/passwd").is_ok());
+        }
+
+        #[test]
+        fn a_connection_has_a_limited_number_of_uploads() {
+            const MAX_UPLOADS: usize = 4;
+
+            let mut state = ConnectionState::new();
+            state.uploads.max_count = MAX_UPLOADS;
+            let upload = || state.uploads.add(tempfile::NamedTempFile::new().unwrap());
+
+            let first = upload().unwrap();
+            for _ in 1..MAX_UPLOADS {
+                upload().unwrap();
+            }
+            assert!(upload().is_err());
+
+            state.uploads.remove(first).unwrap();
+            assert!(upload().is_ok());
+        }
+
         fn load_debug_info_request(path: ServerPath) -> LoadDebugInfoRequest {
             LoadDebugInfoRequest {
                 sessid: Key::new(),
@@ -890,6 +1064,60 @@ mod tests {
                     .await;
             assert!(result.is_err());
             assert!(!is_refused(result));
+        }
+
+        /// Loads debug info that decompresses to `size` bytes, with a read limit of 1 KiB.
+        async fn load_debug_info_decompressing_to(size: u32) -> RpcResult<()> {
+            let mut ctx = remote_context().with_max_read_size(1024);
+            let TempFile { path, key } = file::create_temp_file(&mut ctx, header(), ())
+                .await
+                .unwrap();
+            let data = stack_trace::tests::elf_with_compressed_section(size);
+            file::append_temp_file(&mut ctx, header(), AppendFileRequest { data, key })
+                .await
+                .unwrap();
+
+            let load = load_debug_info_request(ServerPath::new(path));
+            stack_trace::load_debug_info(&mut ctx, header(), load).await
+        }
+
+        #[tokio::test]
+        async fn debug_info_that_decompresses_past_the_read_limit_is_refused() {
+            let result = load_debug_info_decompressing_to(1025).await;
+
+            assert!(result.is_err_and(|error| error.to_string().contains("max_read_size")));
+        }
+
+        #[tokio::test]
+        async fn debug_info_that_decompresses_to_the_read_limit_loads() {
+            assert!(load_debug_info_decompressing_to(1024).await.is_ok());
+        }
+
+        #[tokio::test]
+        async fn a_removed_upload_is_refused() {
+            let mut ctx = remote_context();
+            let TempFile { path, key } = file::create_temp_file(&mut ctx, header(), ())
+                .await
+                .unwrap();
+            file::remove_temp_file(&mut ctx, header(), RemoveFileRequest { key })
+                .await
+                .unwrap();
+
+            let load = load_debug_info_request(ServerPath::new(path));
+            assert!(is_refused(
+                stack_trace::load_debug_info(&mut ctx, header(), load).await
+            ));
+            let append = AppendFileRequest { data: vec![0], key };
+            assert!(
+                file::append_temp_file(&mut ctx, header(), append)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                file::remove_temp_file(&mut ctx, header(), RemoveFileRequest { key })
+                    .await
+                    .is_err()
+            );
         }
 
         #[tokio::test]
@@ -953,22 +1181,22 @@ mod tests {
     }
 
     #[test]
-    fn remote_server_rejects_semihosting_file_mappings() {
-        let mut mapped = SemihostingOptions::new();
-        mapped
-            .add_file("in.txt".to_owned(), "/etc/passwd".to_owned())
-            .unwrap();
+    fn one_call_at_a_time_gets_the_host_replies() {
+        let state = ConnectionState::new();
 
-        let remote = context_with_host_files(HostFiles::Deny);
-        assert!(remote.semihosting_options(mapped.clone()).is_err());
-        assert!(
-            remote
-                .semihosting_options(SemihostingOptions::new())
-                .is_ok()
-        );
+        let first = state.host_replies().unwrap();
+        let old_id = first.next_id();
+        assert!(state.host_replies().is_err());
+        drop(first);
 
-        let local = context_with_host_files(HostFiles::Allow);
-        assert!(local.semihosting_options(mapped).is_ok());
+        let second = state.host_replies().unwrap();
+        let id = second.next_id();
+        assert_ne!(id, old_id);
+        state.deliver_host_reply(HostReply {
+            id,
+            result: Ok(HostValue::Done),
+        });
+        assert_eq!(second.receiver().try_recv().unwrap().id, id);
     }
 
     /// The client can go away while a task publishes events. The server must

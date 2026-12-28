@@ -2,6 +2,7 @@ use std::any::Any;
 
 use super::session_data;
 use crate::cmd::dap_server::debug_adapter::dap::repl_commands::ReplCommand;
+use crate::rpc::utils::run_loop::VectorCatchConfig;
 use crate::rpc::{Key, RttClient};
 use probe_rs_rpc::rtt_client::ScanRegion as WireScanRegion;
 
@@ -45,6 +46,8 @@ pub struct CoreData {
     pub rtt_remote_handle: Option<Key<RttClient>>,
     pub repl_commands: Vec<ReplCommand>,
     pub test_data: Box<dyn Any>,
+    /// The vector catches of the session configuration.
+    pub vector_catch: VectorCatchConfig,
 }
 
 impl CoreData {
@@ -85,12 +88,13 @@ fn stack_frame_display_cache_is_invalidated_before_replacement() {
         target_name: String::new(),
         stack_frames: vec![frame(1)],
         breakpoints: vec![],
-        rtt_scan_ranges: WireScanRegion::Ranges(vec![]),
+        rtt_scan_ranges: WireScanRegion::Ranges(probe_rs_rpc::memory::ReadRanges::new(vec![])),
         rtt_connection: None,
         defmt_state: None,
         rtt_remote_handle: None,
         repl_commands: vec![],
         test_data: Box::new(()),
+        vector_catch: VectorCatchConfig::default(),
     };
 
     core_data.invalidate_stack_frame_cache();

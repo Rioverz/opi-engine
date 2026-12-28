@@ -216,6 +216,11 @@ impl OpenRequest {
         self.path.length.is_some_and(|len| len > MAX_PATH_LEN)
     }
 
+    /// Reads the path from the target. Returns `None` if the path is not valid UTF-8.
+    pub fn path_utf8(&self, core: &mut dyn CoreInterface) -> Result<Option<String>, Error> {
+        Ok(String::from_utf8(self.path.read_bytes(core)?).ok())
+    }
+
     /// Reads the raw mode from the target.
     pub fn mode(&self) -> &'static str {
         self.mode
@@ -264,6 +269,11 @@ impl WriteConsoleRequest {
     pub fn read(&self, core: &mut Core<'_>) -> Result<String, Error> {
         self.0.read(core)
     }
+
+    /// Reads the raw bytes of the string from the target, without a UTF-8 conversion
+    pub fn read_bytes(&self, core: &mut Core<'_>) -> Result<Vec<u8>, Error> {
+        self.0.read_bytes(core)
+    }
 }
 
 /// A request to write to a file on the host
@@ -292,6 +302,23 @@ impl WriteRequest {
         Ok(buf)
     }
 
+    /// Reads up to `max_len` bytes of the buffer from the target, from `offset`.
+    pub fn read_chunk(
+        &self,
+        core: &mut Core<'_>,
+        offset: u32,
+        max_len: u32,
+    ) -> Result<Vec<u8>, Error> {
+        let mut buf = vec![0u8; self.len.saturating_sub(offset).min(max_len) as usize];
+        core.read(self.bytes as u64 + offset as u64, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Tells the target that the host wrote the first `written` bytes.
+    pub fn finish(&self, core: &mut dyn CoreInterface, written: u32) -> Result<(), Error> {
+        write_status(core, (self.len - written) as i32)
+    }
+
     /// Writes the status of the semihosting operation to the return register of the target
     pub fn write_status(&self, core: &mut dyn CoreInterface, status: i32) -> Result<(), Error> {
         write_status(core, status)
@@ -315,6 +342,25 @@ impl ReadRequest {
     /// Returns the number of bytes to read
     pub fn bytes_to_read(&self) -> u32 {
         self.len
+    }
+
+    /// Writes a part of the buffer to the target, from `offset`.
+    pub fn write_chunk_to_target(
+        &self,
+        core: &mut Core<'_>,
+        offset: u32,
+        buf: &[u8],
+    ) -> Result<(), Error> {
+        if !buf.is_empty() {
+            core.write(self.bytes as u64 + offset as u64, buf)?;
+        }
+        Ok(())
+    }
+
+    /// Tells the target that the host filled the first `filled` bytes.
+    pub fn finish(&self, core: &mut dyn CoreInterface, filled: u32) -> Result<(), Error> {
+        // SYS_READ returns the number of bytes that were not filled in.
+        write_status(core, (self.len - filled) as i32)
     }
 
     /// Writes the buffer to the target
@@ -515,6 +561,11 @@ pub(crate) struct ZeroTerminatedString {
 impl ZeroTerminatedString {
     /// Reads the buffer contents from the target, up to [`MAX_STRING_LEN`] bytes.
     pub fn read(&self, core: &mut dyn MemoryInterface) -> Result<String, Error> {
+        Ok(String::from_utf8_lossy(&self.read_bytes(core)?).to_string())
+    }
+
+    /// Reads the raw buffer contents from the target, up to [`MAX_STRING_LEN`] bytes.
+    pub fn read_bytes(&self, core: &mut dyn MemoryInterface) -> Result<Vec<u8>, Error> {
         let mut bytes = Vec::new();
         let mut complete = false;
 
@@ -527,8 +578,12 @@ impl ZeroTerminatedString {
             let mut from = self.address as u64;
 
             while bytes.len() < MAX_STRING_LEN {
-                core.read(from, &mut buf)?;
-                if let Some(end) = buf.iter().position(|&x| x == 0) {
+                let end = match core.read(from, &mut buf) {
+                    Ok(()) => buf.iter().position(|&x| x == 0),
+                    // The block can run past the end of readable memory
+                    Err(_) => read_in_small_reads(core, from, &mut buf)?,
+                };
+                if let Some(end) = end {
                     bytes.extend_from_slice(&buf[..end]);
                     complete = true;
                     break;
@@ -543,8 +598,36 @@ impl ZeroTerminatedString {
             tracing::warn!("Truncated a semihosting string to {MAX_STRING_LEN} bytes.");
         }
 
-        Ok(String::from_utf8_lossy(&bytes).to_string())
+        Ok(bytes)
     }
+}
+
+/// Reads `buf` from `address` in bytes up to the first word boundary, then in words,
+/// and stops at the first zero, whose offset it returns. The first read that fails
+/// gives the error.
+fn read_in_small_reads(
+    core: &mut dyn MemoryInterface,
+    address: u64,
+    buf: &mut [u8],
+) -> Result<Option<usize>, Error> {
+    const WORD_BYTES: usize = 4;
+
+    let mut offset = 0;
+    while offset < buf.len() {
+        let at = address + offset as u64;
+        let size = if at.is_multiple_of(WORD_BYTES as u64) && buf.len() - offset >= WORD_BYTES {
+            WORD_BYTES
+        } else {
+            1
+        };
+        let chunk = &mut buf[offset..offset + size];
+        core.read(at, chunk)?;
+        if let Some(end) = chunk.iter().position(|&x| x == 0) {
+            return Ok(Some(offset + end));
+        }
+        offset += size;
+    }
+    Ok(None)
 }
 
 /// Decodes a semihosting syscall without running the requested action.
@@ -788,6 +871,7 @@ mod tests {
         core::{CortexMState, armv7m::Armv7m, mock::MockProbe},
         sequences::DefaultArmSequence,
     };
+    use crate::core::{CommonCoreState, CoreDriver};
     use crate::test::MockMemory;
     use crate::{BreakpointCause, CoreStatus, HaltReason};
 
@@ -839,6 +923,8 @@ mod tests {
     const DFSR: u64 = 0xE000_ED30;
     const MVFR0: u64 = 0xE000_EF40;
     const S_HALT: u32 = 1 << 17;
+    // DHCSR.C_DEBUGEN: a core whose debug was not reset since the attach
+    const C_DEBUGEN: u32 = 1 << 0;
     const S_REGRDY: u32 = 1 << 16;
     const REGWNR: u32 = 1 << 16;
     const DFSR_BKPT: u32 = 1 << 1;
@@ -875,8 +961,14 @@ mod tests {
         expect_register_read(&mut probe, R1, parameter);
         then(&mut probe);
         let mut state = CortexMState::new();
-        let mut core =
-            Armv7m::new(Box::new(probe), &mut state, DefaultArmSequence::create()).unwrap();
+        let mut common = CommonCoreState::new(0);
+        let mut core = Armv7m::new(
+            Box::new(probe),
+            &mut state,
+            &mut common,
+            DefaultArmSequence::create(),
+        )
+        .unwrap();
         decode_semihosting_syscall(&mut core)
     }
 
@@ -916,7 +1008,7 @@ mod tests {
         probe.expected_read(DFSR, DFSR_BKPT);
         probe.expected_write(DFSR, DFSR_CLEAR_ALL);
         probe.expected_read(MVFR0, 0);
-        probe.expected_read(DHCSR, S_HALT);
+        probe.expected_read(DHCSR, S_HALT | C_DEBUGEN);
         probe.expected_read(DFSR, DFSR_BKPT);
         probe.expected_write(DFSR, DFSR_CLEAR_ALL);
         expect_register_read(&mut probe, PC, CALL_AT);
@@ -929,8 +1021,14 @@ mod tests {
         probe.expected_write(DCRSR, REGWNR | R0);
         probe.expected_read(DHCSR, S_REGRDY);
         let mut state = CortexMState::new();
-        let mut core =
-            Armv7m::new(Box::new(probe), &mut state, DefaultArmSequence::create()).unwrap();
+        let mut common = CommonCoreState::new(0);
+        let mut core = Armv7m::new(
+            Box::new(probe),
+            &mut state,
+            &mut common,
+            DefaultArmSequence::create(),
+        )
+        .unwrap();
 
         let status = core.status().unwrap();
 
@@ -967,5 +1065,170 @@ mod tests {
         };
 
         assert!(buffer.read(&mut memory).is_err());
+    }
+}
+
+// Console string reads on a memory whose readable part ends
+#[cfg(test)]
+mod console_string_tests {
+    use super::*;
+
+    const BASE: u64 = 0x2000_0000;
+    const BLOCK: usize = 128;
+
+    /// Readable bytes at `BASE`; a read that runs past them fails. Each read is recorded.
+    struct EdgedMemory {
+        bytes: Vec<u8>,
+        reads: Vec<(u64, usize)>,
+    }
+
+    impl EdgedMemory {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self {
+                bytes,
+                reads: Vec::new(),
+            }
+        }
+
+        fn end(&self) -> u64 {
+            BASE + self.bytes.len() as u64
+        }
+    }
+
+    impl MemoryInterface for EdgedMemory {
+        fn read(&mut self, address: u64, data: &mut [u8]) -> Result<(), Error> {
+            self.reads.push((address, data.len()));
+            if address < BASE || address + data.len() as u64 > self.end() {
+                return Err(Error::Other(format!("unreadable at {address:#x}")));
+            }
+            let at = (address - BASE) as usize;
+            data.copy_from_slice(&self.bytes[at..at + data.len()]);
+            Ok(())
+        }
+        fn supports_native_64bit_access(&mut self) -> bool {
+            false
+        }
+        fn read_64(&mut self, _: u64, _: &mut [u64]) -> Result<(), Error> {
+            unimplemented!("reads go through read")
+        }
+        fn read_32(&mut self, _: u64, _: &mut [u32]) -> Result<(), Error> {
+            unimplemented!("reads go through read")
+        }
+        fn read_16(&mut self, _: u64, _: &mut [u16]) -> Result<(), Error> {
+            unimplemented!("reads go through read")
+        }
+        fn read_8(&mut self, _: u64, _: &mut [u8]) -> Result<(), Error> {
+            unimplemented!("reads go through read")
+        }
+        fn write_64(&mut self, _: u64, _: &[u64]) -> Result<(), Error> {
+            unimplemented!("a string read writes nothing")
+        }
+        fn write_32(&mut self, _: u64, _: &[u32]) -> Result<(), Error> {
+            unimplemented!("a string read writes nothing")
+        }
+        fn write_16(&mut self, _: u64, _: &[u16]) -> Result<(), Error> {
+            unimplemented!("a string read writes nothing")
+        }
+        fn write_8(&mut self, _: u64, _: &[u8]) -> Result<(), Error> {
+            unimplemented!("a string read writes nothing")
+        }
+        fn supports_8bit_transfers(&self) -> Result<bool, Error> {
+            Ok(true)
+        }
+        fn flush(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn string_at(address: u64) -> ZeroTerminatedString {
+        ZeroTerminatedString {
+            address: address as u32,
+            length: None,
+        }
+    }
+
+    // Text bytes, a zero at `zero`, then `fill` up to `len`
+    fn memory(text: &[u8], zero: usize, len: usize, fill: u8) -> EdgedMemory {
+        let mut bytes = vec![fill; len];
+        bytes[..text.len()].copy_from_slice(text);
+        bytes[zero] = 0;
+        EdgedMemory::new(bytes)
+    }
+
+    #[test]
+    fn console_bytes_come_back_raw_and_read_still_converts() {
+        let text = [0xC2, 0xB0, 0xFF];
+        let mut memory = memory(&text, text.len(), 2 * BLOCK, b'x');
+        assert_eq!(string_at(BASE).read_bytes(&mut memory).unwrap(), text);
+        assert_eq!(string_at(BASE).read(&mut memory).unwrap(), "\u{B0}\u{FFFD}");
+    }
+
+    #[test]
+    fn a_string_ending_near_the_end_of_readable_memory_is_read_in_full() {
+        let readable = 64;
+        let text = vec![b'a'; readable - 4];
+        let mut memory = memory(&text, text.len(), readable, 0);
+        let bytes = string_at(BASE).read_bytes(&mut memory).unwrap();
+        assert_eq!(bytes, text);
+        assert_eq!(
+            memory.reads[0],
+            (BASE, BLOCK),
+            "the block read is tried first"
+        );
+        assert!(
+            memory.reads[1..].iter().all(|&(_, len)| len <= 4),
+            "then small reads only: {:x?}",
+            memory.reads
+        );
+    }
+
+    #[test]
+    fn an_unreadable_byte_before_the_zero_fails_with_the_error_of_its_small_read() {
+        let readable = 64;
+        let mut memory = EdgedMemory::new(vec![b'a'; readable]);
+        let error = string_at(BASE).read_bytes(&mut memory).unwrap_err();
+        let end = memory.end();
+        assert_eq!(*memory.reads.last().unwrap(), (end, 4));
+        assert_eq!(
+            error.to_string(),
+            Error::Other(format!("unreadable at {end:#x}")).to_string()
+        );
+    }
+
+    #[test]
+    fn a_readable_string_longer_than_a_block_is_read_in_blocks() {
+        let zero = 2 * BLOCK + 44;
+        let text = vec![b'b'; zero];
+        let mut memory = memory(&text, zero, 4 * BLOCK, b'c');
+        assert_eq!(string_at(BASE).read_bytes(&mut memory).unwrap(), text);
+        let blocks: Vec<_> = (0..3).map(|n| (BASE + (n * BLOCK) as u64, BLOCK)).collect();
+        assert_eq!(memory.reads, blocks);
+    }
+
+    #[test]
+    fn an_unaligned_string_is_read_in_bytes_to_the_word_boundary_then_in_words() {
+        let readable = 64;
+        let start = BASE + 1;
+        let mut bytes = vec![b'd'; readable];
+        bytes[20] = 0;
+        let mut memory = EdgedMemory::new(bytes);
+        assert_eq!(
+            string_at(start).read_bytes(&mut memory).unwrap(),
+            vec![b'd'; 19]
+        );
+        let small = &memory.reads[1..];
+        assert_eq!(
+            &small[..4],
+            &[(BASE + 1, 1), (BASE + 2, 1), (BASE + 3, 1), (BASE + 4, 4)],
+            "{:x?}",
+            memory.reads
+        );
+        assert!(
+            small[3..]
+                .windows(2)
+                .all(|w| w[1].0 == w[0].0 + 4 && w[1].1 == 4),
+            "{:x?}",
+            memory.reads
+        );
     }
 }

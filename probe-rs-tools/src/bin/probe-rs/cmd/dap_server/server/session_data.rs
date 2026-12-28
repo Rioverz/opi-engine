@@ -12,11 +12,15 @@ use crate::cmd::{
             adapter::DebugAdapter,
             core_status::DapStatus,
             dap_types::{ContinuedEventBody, MessageSeverity, Source, StoppedEventBody},
-            repl_commands::{REPL_COMMANDS, embedded_test::EMBEDDED_TEST},
+            repl_commands::{
+                REPL_COMMANDS,
+                embedded_test::{EMBEDDED_TEST, EmbeddedTests},
+            },
         },
     },
     run::EmbeddedTestElfInfo,
 };
+use crate::rpc::utils::run_loop::VectorCatchConfig;
 use crate::rpc::{Key, RttClient};
 use crate::util::cli::attach_probe as attach_probe_rpc;
 use crate::util::stream_decoder::{DefmtProcessor, DefmtState, StreamDecoder, TextDecoder};
@@ -25,6 +29,7 @@ use probe_rs::{BreakpointCause, CoreStatus, HaltReason, rtt::find_rtt_control_bl
 use probe_rs_debug::SourceLocation;
 use probe_rs_rpc::breakpoints::SourceBreakpointLocation;
 use probe_rs_rpc::format::FormatKind;
+use probe_rs_rpc::memory::ReadRanges;
 use probe_rs_rpc::rtt_client::ScanRegion as WireScanRegion;
 use probe_rs_rpc_client::{ResolvedUpload, RpcClient, SessionInterface};
 use std::{any::Any, env::set_current_dir, path::Path};
@@ -106,7 +111,11 @@ impl SessionData {
                 // Reuse the shared CLI helper: it uploads any user-supplied chip
                 // description, selects a probe, and performs the `probe/attach` RPC.
                 let probe_options = config.probe_options();
-                attach_probe_rpc(client, probe_options, None, false).await?
+                let image = config
+                    .core_configs
+                    .first()
+                    .and_then(|core| core.program_binary.as_deref());
+                attach_probe_rpc(client, probe_options, image, false).await?
             }
         };
         let sessid = session.session_key();
@@ -239,10 +248,10 @@ impl SessionData {
                         WireScanRegion::Exact(addr)
                     } else {
                         // Do not scan the memory for the control block.
-                        WireScanRegion::Ranges(vec![])
+                        WireScanRegion::Ranges(ReadRanges::new(vec![]))
                     }
                 }
-                _ => WireScanRegion::Ranges(vec![]),
+                _ => WireScanRegion::Ranges(ReadRanges::new(vec![])),
             };
         }
 
@@ -968,16 +977,12 @@ fn build_core_data(
         && let Some(elf_info) = EmbeddedTestElfInfo::from_elf(path_to_elf)?
     {
         tracing::debug!("Embedded Test Metadata: {:?}", elf_info);
-        if elf_info.version != 1 {
-            tracing::info!("Detected unsupported embedded-test version in ELF file.");
-        } else {
-            tracing::info!(
-                "Detected embedded-test in ELF file. Adding `test` command to Debug Console."
-            );
+        tracing::info!(
+            "Detected embedded-test in ELF file. Adding `test` command to Debug Console."
+        );
 
-            repl_commands.push(EMBEDDED_TEST);
-            test_data = Box::new(elf_info);
-        }
+        repl_commands.push(EMBEDDED_TEST);
+        test_data = Box::new(EmbeddedTests::from(elf_info));
     }
 
     Ok(CoreData {
@@ -986,12 +991,18 @@ fn build_core_data(
         target_name: format!("{}-{}", core_configuration.core_index, target_name),
         stack_frames: vec![],
         breakpoints: vec![],
-        rtt_scan_ranges: WireScanRegion::Ranges(vec![]),
+        rtt_scan_ranges: WireScanRegion::Ranges(ReadRanges::new(vec![])),
         rtt_connection: None,
         defmt_state: None,
         rtt_remote_handle: None,
         repl_commands,
         test_data,
+        vector_catch: VectorCatchConfig {
+            catch_hardfault: core_configuration.catch_hardfault,
+            catch_reset: core_configuration.catch_reset,
+            catch_svc: core_configuration.catch_svc,
+            catch_hlt: core_configuration.catch_hlt,
+        },
     })
 }
 

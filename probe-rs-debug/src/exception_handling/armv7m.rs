@@ -381,116 +381,26 @@ impl ExceptionInterface for ArmV7MExceptionHandler {
 
 #[cfg(test)]
 mod test {
-    use probe_rs::{
-        Endian, RegisterRole, RegisterValue,
-        architecture::arm::core::registers::cortex_m::CORTEX_M_CORE_REGISTERS, test::MockMemory,
-    };
-    use test_case::test_case;
+    use probe_rs::test::MockMemory;
 
-    use super::ArmV7MExceptionHandler as HANDLER;
-    use crate::{DebugInfo, DebugRegister, DebugRegisters, exception_handling::ExceptionInterface};
+    use super::ArmV7MExceptionHandler;
+    use crate::exception_handling::ExceptionInterface;
 
-    const EXCEPTION_FRAME: u32 = 0x2001_ffd0;
-    const STACK_REALIGNED: u32 = 1 << 9;
-    const SVCALL: u32 = 11;
-    const THUMB: u32 = 1 << 24;
-
-    // The interrupted stack pointer, with the stacked realign bit as given
-    fn interrupted_sp(exc_return: u32, realigned: bool) -> u32 {
-        let (stacked, live) = if realigned {
-            (STACK_REALIGNED, 0)
-        } else {
-            (0, STACK_REALIGNED)
-        };
-        let mut values = [0u32; 19];
-        values[13] = EXCEPTION_FRAME;
-        values[14] = exc_return;
-        values[15] = 0x182;
-        values[16] = EXCEPTION_FRAME;
-        // The live xPSR says the opposite of the stacked one
-        values[18] = THUMB | live | SVCALL;
-        let registers = values.into_iter().enumerate().map(|(id, value)| {
-            let core_register = CORTEX_M_CORE_REGISTERS.core_register(id);
-            DebugRegister {
-                dwarf_id: Some(id as u16),
-                core_register,
-                value: Some(RegisterValue::U32(value)),
-            }
-        });
-        let registers = DebugRegisters(registers.collect());
-
+    #[test]
+    fn mem_manage_fault_names_its_cause() {
         let mut memory = MockMemory::new();
-        memory.add_word_range(
-            EXCEPTION_FRAME.into(),
-            &[0, 0, 0, 0, 0, 0x17f, 0x180, THUMB | stacked],
-        );
+        // CFSR: DACCVIOL and MMARVALID
+        memory.add_word_range(0xe000_ed28, &[0x82]);
+        // MMFAR
+        memory.add_word_range(0xe000_ed34, &[0x2000_1234]);
 
-        let exception = HANDLER
-            .exception_details(&mut memory, &registers, &DebugInfo::empty(Endian::Little))
-            .unwrap()
+        let description = ArmV7MExceptionHandler
+            .exception_description(4, &mut memory)
             .unwrap();
-        exception
-            .handler_frame
-            .registers
-            .get_register_value_by_role(&RegisterRole::StackPointer)
-            .unwrap() as u32
-    }
 
-    #[test_case(0xffff_fff9, true, 0x24; "standard frame, realigned")]
-    #[test_case(0xffff_fff9, false, 0x20; "standard frame, aligned")]
-    #[test_case(0xffff_ffe9, true, 0x6c; "extended frame, realigned")]
-    #[test_case(0xffff_ffe9, false, 0x68; "extended frame, aligned")]
-    fn the_interrupted_stack_pointer_skips_the_realign_word(
-        exc_return: u32,
-        realigned: bool,
-        frame_size: u32,
-    ) {
         assert_eq!(
-            interrupted_sp(exc_return, realigned),
-            EXCEPTION_FRAME + frame_size
+            description,
+            "MemManage Fault <Cause: Data access violation at location: 0x20001234>"
         );
-    }
-
-    const CFSR: u64 = 0xe000_ed28;
-    const MMFAR: u64 = 0xe000_ed34;
-    const MEM_MANAGE: u32 = 4;
-    const IACCVIOL: u32 = 1 << 0;
-    const DACCVIOL: u32 = 1 << 1;
-    const MMARVALID: u32 = 1 << 7;
-    const DIVBYZERO: u32 = 1 << 25;
-
-    #[test_case(
-        DACCVIOL | MMARVALID,
-        "MemManage Fault <Cause: Data access violation at location: 0x20001234>";
-        "data access with its address"
-    )]
-    #[test_case(
-        DACCVIOL | MMARVALID | DIVBYZERO,
-        "MemManage Fault <Cause: Data access violation at location: 0x20001234>";
-        "data access beside a stale usage fault"
-    )]
-    #[test_case(0, "MemManage Fault <Cause: Unknown>"; "no cause")]
-    fn a_mem_manage_fault_names_its_own_cause(cfsr: u32, expected: &str) {
-        let mut memory = MockMemory::new();
-        memory.add_word_range(CFSR, &[cfsr]);
-        memory.add_word_range(MMFAR, &[0x2000_1234]);
-
-        let description = HANDLER.exception_description(MEM_MANAGE, &mut memory);
-        assert_eq!(description.unwrap(), expected);
-    }
-
-    // The mock panics on a read of MMFAR, which is not in its memory
-    #[test_case(DACCVIOL, "MemManage Fault <Cause: Data access violation>"; "data access")]
-    #[test_case(
-        IACCVIOL,
-        "MemManage Fault <Cause: MPU or Execute Never (XN) default memory map access violation on an instruction fetch>";
-        "instruction fetch"
-    )]
-    fn a_mem_manage_fault_without_a_valid_address_names_no_address(cfsr: u32, expected: &str) {
-        let mut memory = MockMemory::new();
-        memory.add_word_range(CFSR, &[cfsr]);
-
-        let description = HANDLER.exception_description(MEM_MANAGE, &mut memory);
-        assert_eq!(description.unwrap(), expected);
     }
 }

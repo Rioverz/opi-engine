@@ -40,8 +40,8 @@ use probe_rs_rpc::core_ops::{
     CoreAccessRequest, CoreBreakpointsRequest, CoreDumpRequest, CoreHaltRequest,
     CoreReadRegistersRequest, CoreVectorCatchRequest, CoreWriteRegRequest,
     HandleSemihostingRequest, HandleSemihostingResult, StepRequest, StepResponse, WireCoreDump,
-    WireCoreInformation, WireCoreMetadata, WireCoreStatus, WireRegisterId, WireRegisterReadResult,
-    WireRegisterValue, WireSteppingMode, WireVectorCatchCondition,
+    WireCoreInformation, WireCoreMetadata, WireCoreStatus, WireDefaultCoreDump, WireRegisterId,
+    WireRegisterReadResult, WireRegisterValue, WireSteppingMode, WireVectorCatchCondition,
 };
 use probe_rs_rpc::cores::{CoresRequest, CoresStatusMap, HaltCoresRequest};
 use probe_rs_rpc::debug_vars::{
@@ -49,7 +49,7 @@ use probe_rs_rpc::debug_vars::{
     VariablesRequest, WireEvaluateResponse, WireScope, WireSetVariableResponse, WireVariable,
 };
 use probe_rs_rpc::disassemble::{DisassembleRequest, WireDisassembledInstruction};
-use probe_rs_rpc::file::{AppendFileRequest, ServerPath, TempFile};
+use probe_rs_rpc::file::{AppendFileRequest, RemoveFileRequest, ServerPath, TempFile};
 use probe_rs_rpc::flash::{
     BootInfo, BootRequest, BuildRequest, BuildResult, DownloadOptions, EraseAllRequest,
     EraseRangeRequest, FlashRequest, LoadRegionRequest, NewFlashLoaderRequest, ProgressEvent,
@@ -59,7 +59,9 @@ use probe_rs_rpc::format::FormatOptions;
 use probe_rs_rpc::info::{
     InfoEvent, TargetInfoRequest, TargetMetadataRequest, WireSessionTargetMetadata,
 };
-use probe_rs_rpc::memory::{ReadBytesRequest, ReadMemoryRequest, WriteMemoryRequest};
+use probe_rs_rpc::memory::{
+    ReadBytesRequest, ReadCount, ReadMemoryRequest, ReadRanges, WriteMemoryRequest,
+};
 use probe_rs_rpc::monitor::{
     MonitorExitReason, MonitorMode, MonitorOptions, MonitorRequest, RttEvent, SemihostingEvent,
     SerialEvent, SerialWriteRequest,
@@ -74,7 +76,6 @@ use probe_rs_rpc::rtt_client::{
     RttDownRequest, RttPollResult, ScanRegion,
 };
 use probe_rs_rpc::rtt_config::RttChannelConfig;
-use probe_rs_rpc::semihosting_options::SemihostingOptions;
 use probe_rs_rpc::stack_trace::{
     LoadDebugInfoRequest, RichStackTraces, StackTraces, TakeRichStackTraceRequest,
     TakeStackTraceRequest,
@@ -89,23 +90,24 @@ use probe_rs_rpc::transport::{
 use probe_rs_rpc::{
     AttachEndpoint, BootEndpoint, BuildEndpoint, ChipInfoEndpoint, CleanUpRttEndpoint,
     ClearCoreDebugStateEndpoint, ClearRttControlBlockEndpoint, CoreClearHwBpsEndpoint,
-    CoreDumpEndpoint, CoreEnableVcEndpoint, CoreHaltEndpoint, CoreMetadataEndpoint,
-    CoreReadRegistersEndpoint, CoreRunEndpoint, CoreSetHwBpsEndpoint, CoreStatusEndpoint,
-    CoreStepEndpoint, CoreWriteRegEndpoint, CoresStatusEndpoint, CreateRttClientEndpoint,
-    CreateTempFileEndpoint, DisassembleEndpoint, EraseAllEndpoint, EraseRangeEndpoint,
-    EvaluateEndpoint, FlashEndpoint, GetRttChannelsEndpoint, HaltCoresEndpoint,
-    HandleSemihostingEndpoint, ListChipFamiliesEndpoint, ListProbesEndpoint, ListTestsEndpoint,
-    LoadChipFamilyEndpoint, LoadDebugInfoEndpoint, LoadRegionEndpoint, LoadSvdEndpoint,
-    MonitorEndpoint, NewFlashLoaderEndpoint, PollRttUpEndpoint, ProgressEventTopic,
-    ReadBytesEndpoint, ReadMemory8Endpoint, ReadMemory16Endpoint, ReadMemory32Endpoint,
-    ReadMemory64Endpoint, ResetCoreAndHaltEndpoint, ResetCoreEndpoint, ResetTargetEndpoint,
-    ResolveSourceBreakpointsEndpoint, ResolveSourceLocationsEndpoint, ResumeCoresEndpoint,
-    RpcError, RpcResult, RttDownEndpoint, RttTopic, RunTestEndpoint, ScopesEndpoint,
-    SelectProbeEndpoint, SemihostingTopic, SerialTopic, SerialWriteEndpoint, SetVariableEndpoint,
-    TakeRichStackTraceEndpoint, TakeStackTraceEndpoint, TargetInfoDataTopic, TargetInfoEndpoint,
-    TargetMetadataEndpoint, TempFileDataEndpoint, TestKickoffEndpoint, TokioSpawner,
-    VariablesEndpoint, VerifyEndpoint, WriteBytesEndpoint, WriteMemory8Endpoint,
-    WriteMemory16Endpoint, WriteMemory32Endpoint, WriteMemory64Endpoint,
+    CoreDumpDefaultEndpoint, CoreDumpEndpoint, CoreEnableVcEndpoint, CoreHaltEndpoint,
+    CoreMetadataEndpoint, CoreReadRegistersEndpoint, CoreRunEndpoint, CoreSetHwBpsEndpoint,
+    CoreStatusEndpoint, CoreStepEndpoint, CoreWriteRegEndpoint, CoresStatusEndpoint,
+    CreateRttClientEndpoint, CreateTempFileEndpoint, DisassembleEndpoint, EraseAllEndpoint,
+    EraseRangeEndpoint, EvaluateEndpoint, FlashEndpoint, GetRttChannelsEndpoint, HaltCoresEndpoint,
+    HandleSemihostingEndpoint, HostCallTopic, ListChipFamiliesEndpoint, ListProbesEndpoint,
+    ListTestsEndpoint, LoadChipFamilyEndpoint, LoadDebugInfoEndpoint, LoadRegionEndpoint,
+    LoadSvdEndpoint, MonitorEndpoint, NewFlashLoaderEndpoint, PollRttUpEndpoint,
+    ProgressEventTopic, ReadBytesEndpoint, ReadMemory8Endpoint, ReadMemory16Endpoint,
+    ReadMemory32Endpoint, ReadMemory64Endpoint, RemoveTempFileEndpoint, ResetCoreAndHaltEndpoint,
+    ResetCoreEndpoint, ResetTargetEndpoint, ResolveSourceBreakpointsEndpoint,
+    ResolveSourceLocationsEndpoint, ResumeCoresEndpoint, RpcError, RpcResult, RttDownEndpoint,
+    RttTopic, RunTestEndpoint, ScopesEndpoint, SelectProbeEndpoint, SemihostingTopic, SerialTopic,
+    SerialWriteEndpoint, SetVariableEndpoint, TakeRichStackTraceEndpoint, TakeStackTraceEndpoint,
+    TargetInfoDataTopic, TargetInfoEndpoint, TargetMetadataEndpoint, TempFileDataEndpoint,
+    TempFileHandle, TestKickoffEndpoint, TokioSpawner, VariablesEndpoint, VerifyEndpoint,
+    WriteBytesEndpoint, WriteMemory8Endpoint, WriteMemory16Endpoint, WriteMemory32Endpoint,
+    WriteMemory64Endpoint,
 };
 use probe_rs_rpc::{FlashLoader, Key, RttClient, Session};
 
@@ -140,6 +142,8 @@ pub enum ClientError {
     ///
     /// Use the same probe-rs version for the client and the server.
     IncompatibleServer,
+    /// Another monitor or test call of this connection already uses semihosting files.
+    HostFilesInUse,
     /// The server refused the request.
     #[display("{0}")]
     Remote(RpcError),
@@ -164,6 +168,14 @@ pub(crate) fn from_host_err(e: HostErr<WireError>) -> ClientError {
 fn from_io_closed(_: IoClosed) -> ClientError {
     ClientError::Transport(TransportError::Closed)
 }
+
+mod host_files;
+mod semihosting_mappings;
+mod semihosting_options;
+
+pub use host_files::HostFiles;
+pub use semihosting_mappings::MappingError;
+pub use semihosting_options::{Mapping, SemihostingOptions};
 
 #[cfg(feature = "remote")]
 mod ssh;
@@ -280,7 +292,6 @@ pub async fn connect(
     token: Option<&str>,
     user_agent: &str,
 ) -> Result<RpcClient, ClientError> {
-    use rustls::ClientConfig;
     use tokio_tungstenite::{connect_async_tls_with_config, tungstenite::ClientRequestBuilder};
 
     #[cfg(unix)]
@@ -301,31 +312,21 @@ pub async fn connect(
     // there are setups where the user uses port forwarding and the file actually needs to be
     // uploaded for correct behavior. Therefore, this check is not performed.
 
+    // Loading the platform's root certificates fails on a Linux system without a CA bundle, so
+    // only a wss:// connection sets up TLS.
+    let connector = if uri.scheme_str() == Some("wss") {
+        Some(tls_connector()?)
+    } else {
+        None
+    };
+
     let req = ClientRequestBuilder::new(uri).with_header("User-Agent", user_agent);
 
-    // TODO: implement something more secure
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let rustls_connector = ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .map_err(|error| TransportError::Message(format!("Failed to configure TLS: {error}")))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(tls::NoCertificateVerification::new(
-            (*provider).clone(),
-        )))
-        .with_no_client_auth();
-
-    let (ws_stream, resp) = connect_async_tls_with_config(
-        req,
-        None,
-        false,
-        Some(tokio_tungstenite::Connector::Rustls(Arc::new(
-            rustls_connector,
-        ))),
-    )
-    .await
-    .map_err(|error| {
-        TransportError::Message(format!("Failed to connect to {shown_uri}: {error}"))
-    })?;
+    let (ws_stream, resp) = connect_async_tls_with_config(req, None, false, connector)
+        .await
+        .map_err(|error| {
+            TransportError::Message(format!("Failed to connect to {shown_uri}: {error}"))
+        })?;
 
     // Respond to the challenge
     let challenge = resp
@@ -336,6 +337,22 @@ pub async fn connect(
         .map_err(|_| TransportError::Message("Failed to parse challenge header".into()))?;
 
     rpc_client_from_websocket(ws_stream, challenge, token).await
+}
+
+/// Builds a TLS connector that checks the server's certificate against the platform's trust store.
+#[cfg(feature = "remote")]
+fn tls_connector() -> Result<tokio_tungstenite::Connector, ClientError> {
+    use rustls::ClientConfig;
+    use rustls_platform_verifier::BuilderVerifierExt;
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .and_then(|builder| builder.with_platform_verifier())
+        .map_err(|error| TransportError::Message(format!("Failed to configure TLS: {error}")))?
+        .with_no_client_auth();
+
+    Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
 }
 
 #[cfg(all(feature = "remote", unix))]
@@ -355,74 +372,15 @@ pub async fn connect_unix(path: &str) -> Result<RpcClient, ClientError> {
     RpcClient::new_from_wire(tx, rx).ensure_compatible().await
 }
 
-#[cfg(feature = "remote")]
-mod tls {
-    use rustls::DigitallySignedStruct;
-    use rustls::client::danger::HandshakeSignatureValid;
-    use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
-    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-
-    #[derive(Debug)]
-    pub struct NoCertificateVerification(CryptoProvider);
-
-    impl NoCertificateVerification {
-        pub fn new(provider: CryptoProvider) -> Self {
-            Self(provider)
-        }
-    }
-
-    impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _server_name: &ServerName<'_>,
-            _ocsp: &[u8],
-            _now: UnixTime,
-        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            verify_tls12_signature(
-                message,
-                cert,
-                dss,
-                &self.0.signature_verification_algorithms,
-            )
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            verify_tls13_signature(
-                message,
-                cert,
-                dss,
-                &self.0.signature_verification_algorithms,
-            )
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            self.0.signature_verification_algorithms.supported_schemes()
-        }
-    }
-}
-
 /// Websocket-backed connection to a remote probe-rs server.
 #[derive(Clone)]
 pub struct RpcClient {
     client: HostClient<WireError>,
     upload_cache: Arc<Mutex<UploadCache>>,
     is_localhost: bool,
+    /// Held by the monitor or test call that answers host calls. The connection has one host call
+    /// topic, so only one call at a time can.
+    host_files_lock: Arc<Mutex<()>>,
     closer: Option<Closer>,
 }
 
@@ -459,6 +417,7 @@ impl RpcClient {
             ),
             upload_cache: Arc::new(Mutex::new(UploadCache::default())),
             is_localhost: false,
+            host_files_lock: Arc::new(Mutex::new(())),
             closer: None,
         }
     }
@@ -669,60 +628,80 @@ impl RpcClient {
         res
     }
 
+    /// Like [`Self::send_and_read_stream`], for a request that runs the target. It also answers the
+    /// host calls of the server.
+    async fn run_monitored<E, R>(
+        &self,
+        req: &E::Request,
+        host_files: Option<HostFiles>,
+        on_msg: impl AsyncFnMut(MonitorEvent),
+    ) -> Result<R, ClientError>
+    where
+        E: postcard_rpc::Endpoint<Response = RpcResult<R>>,
+        E::Request: Serialize + Schema,
+        E::Response: DeserializeOwned + Schema,
+    {
+        let run = self.send_and_read_stream::<E, MonitorEvent, R>(req, on_msg);
+        let Some(host_files) = host_files else {
+            return run.await;
+        };
+
+        let _lock = self
+            .host_files_lock
+            .try_lock()
+            .map_err(|_| ClientError::HostFilesInUse)?;
+        // Each core has at most one call, so this queue does not drop a call.
+        let mut host_calls = <HostCallTopic as MultiTopic>::subscribe(&self.client, 64).await?;
+
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => result,
+            _ = host_files.serve(self, &mut host_calls) => run.await,
+        }
+    }
+
     /// Resolve a local file to the path the RPC server should use, along with
     /// its content identity.
     ///
     /// Reads and hashes the file once, reuses a prior remote upload when the
     /// canonical path and content hash match, and uploads only on cache miss.
-    /// Failed uploads never update the cache. The file is hashed even for a
-    /// local session, where the returned hash is the caller's only way to tell
-    /// whether the contents changed since a previous resolve.
+    /// An upload with other contents replaces the prior upload of the file, and
+    /// the server then refuses the path of the prior one. Failed uploads never
+    /// update the cache.
+    ///
+    /// The file is hashed even for a local session, where the returned hash is
+    /// the caller's only way to tell whether the contents changed since a
+    /// previous resolve.
     pub async fn resolve_upload(&self, src_path: &Path) -> Result<ResolvedUpload, ClientError> {
         let src_path = src_path
             .canonicalize()
             .unwrap_or_else(|_| src_path.to_path_buf());
+
+        // One resolve at a time, so that a slow upload of old contents does not replace a newer
+        // one.
+        let mut cache = self.upload_cache.lock().await;
 
         let data = tokio::fs::read(&src_path)
             .await
             .map_err(|e| ClientError::FileRead(src_path.clone(), e))?;
         let content_hash = ContentHash::from_bytes(&data);
 
-        if self.is_localhost {
-            return Ok(ResolvedUpload {
-                remote_path: local_server_path(&src_path),
-                canonical_path: src_path,
-                content_hash,
-            });
-        }
-
-        if let Some(remote_path) = self
-            .upload_cache
-            .lock()
-            .await
-            .lookup(&src_path, content_hash)
-        {
+        let remote_path = if self.is_localhost {
+            local_server_path(&src_path)
+        } else if let Some(remote_path) = cache.lookup(&src_path, content_hash) {
             tracing::debug!("Reusing cached upload for {}", src_path.display());
-            return Ok(ResolvedUpload {
-                canonical_path: src_path,
-                content_hash,
-                remote_path,
-            });
-        }
-
-        let remote_path = self
-            .upload_bytes(&src_path, &data)
-            .await
-            .map_err(|e| TransportError::Message(format!("Failed to upload file: {e}")))?;
-
-        let mut cache = self.upload_cache.lock().await;
-        if let Some(existing) = cache.lookup(&src_path, content_hash) {
-            return Ok(ResolvedUpload {
-                canonical_path: src_path,
-                content_hash,
-                remote_path: existing,
-            });
-        }
-        cache.insert(src_path.clone(), content_hash, remote_path.clone());
+            remote_path
+        } else {
+            let file = self
+                .upload_bytes(&src_path, &data)
+                .await
+                .map_err(|e| TransportError::Message(format!("Failed to upload file: {e}")))?;
+            let remote_path = ServerPath::new(&file.path);
+            if let Some(replaced) = cache.insert(src_path.clone(), content_hash, file) {
+                self.remove_upload(replaced).await;
+            }
+            remote_path
+        };
 
         Ok(ResolvedUpload {
             canonical_path: src_path,
@@ -749,21 +728,32 @@ impl RpcClient {
         Ok(self.resolve_upload(src_path).await?.remote_path)
     }
 
-    async fn upload_bytes(&self, src_path: &Path, data: &[u8]) -> Result<ServerPath, ClientError> {
+    async fn upload_bytes(&self, src_path: &Path, data: &[u8]) -> Result<TempFile, ClientError> {
         tracing::debug!("Uploading {} ({} bytes)", src_path.display(), data.len());
 
-        let TempFile { key, path } = self.send_resp::<CreateTempFileEndpoint, _>(&()).await?;
+        let file = self.send_resp::<CreateTempFileEndpoint, _>(&()).await?;
 
         for chunk in data.chunks(1024 * 512) {
-            self.send_resp::<TempFileDataEndpoint, _>(&AppendFileRequest {
+            let request = AppendFileRequest {
                 data: chunk.into(),
-                key,
-            })
-            .await?;
+                key: file.key,
+            };
+            if let Err(error) = self.send_resp::<TempFileDataEndpoint, _>(&request).await {
+                self.remove_upload(file.key).await;
+                return Err(error);
+            }
         }
 
-        tracing::debug!("Uploaded file to {path}");
-        Ok(ServerPath::new(path))
+        tracing::debug!("Uploaded file to {}", file.path);
+        Ok(file)
+    }
+
+    /// Deletes an uploaded file on the server. A failure only costs disk space there.
+    async fn remove_upload(&self, key: Key<TempFileHandle>) {
+        let request = RemoveFileRequest { key };
+        if let Err(error) = self.send_resp::<RemoveTempFileEndpoint, _>(&request).await {
+            tracing::warn!("Failed to delete an unused upload: {error}");
+        }
     }
 
     pub async fn attach_probe(&self, request: AttachRequest) -> Result<AttachResult, ClientError> {
@@ -1072,15 +1062,18 @@ impl SessionInterface {
         &self,
         mode: MonitorMode,
         options: MonitorOptions,
+        host_files: Option<HostFiles>,
         on_msg: impl AsyncFnMut(MonitorEvent),
     ) -> Result<MonitorExitReason, ClientError> {
         self.client
-            .send_and_read_stream::<MonitorEndpoint, MonitorEvent, _>(
+            .run_monitored::<MonitorEndpoint, _>(
                 &MonitorRequest {
                     sessid: self.sessid,
                     mode,
                     options,
+                    host_calls: host_files.is_some(),
                 },
+                host_files,
                 on_msg,
             )
             .await
@@ -1119,18 +1112,19 @@ impl SessionInterface {
     pub async fn list_tests(
         &self,
         boot_info: BootInfo,
-        rtt_client: Option<Key<RttClient>>,
-        semihosting_options: SemihostingOptions,
+        options: MonitorOptions,
+        host_files: Option<HostFiles>,
         on_msg: impl AsyncFnMut(MonitorEvent),
     ) -> Result<Tests, ClientError> {
         self.client
-            .send_and_read_stream::<ListTestsEndpoint, MonitorEvent, _>(
+            .run_monitored::<ListTestsEndpoint, _>(
                 &ListTestsRequest {
                     sessid: self.sessid,
                     boot_info,
-                    rtt_client,
-                    semihosting_options,
+                    options,
+                    host_calls: host_files.is_some(),
                 },
+                host_files,
                 on_msg,
             )
             .await
@@ -1140,17 +1134,18 @@ impl SessionInterface {
         &self,
         test: Test,
         rtt_client: Option<Key<RttClient>>,
-        semihosting_options: SemihostingOptions,
+        host_files: Option<HostFiles>,
         on_msg: impl AsyncFnMut(MonitorEvent),
     ) -> Result<TestResult, ClientError> {
         self.client
-            .send_and_read_stream::<RunTestEndpoint, MonitorEvent, _>(
+            .run_monitored::<RunTestEndpoint, _>(
                 &RunTestRequest {
                     sessid: self.sessid,
                     test,
                     rtt_client,
-                    semihosting_options,
+                    host_calls: host_files.is_some(),
                 },
+                host_files,
                 on_msg,
             )
             .await
@@ -1451,7 +1446,7 @@ impl SessionInterface {
         memory_reference: u64,
         byte_offset: i64,
         instruction_offset: i64,
-        instruction_count: i64,
+        instruction_count: usize,
     ) -> Result<Vec<WireDisassembledInstruction>, ClientError> {
         self.client
             .send_resp::<DisassembleEndpoint, _>(&DisassembleRequest {
@@ -1460,7 +1455,7 @@ impl SessionInterface {
                 memory_reference,
                 byte_offset,
                 instruction_offset,
-                instruction_count,
+                instruction_count: ReadCount::new(instruction_count),
             })
             .await
     }
@@ -1510,7 +1505,7 @@ impl CoreInterface {
                 sessid: self.sessid,
                 core: self.core,
                 address,
-                count: count as u32,
+                count: ReadCount::new(count),
             })
             .await
     }
@@ -1523,7 +1518,7 @@ impl CoreInterface {
                 sessid: self.sessid,
                 core: self.core,
                 address,
-                count: count as u64,
+                count: ReadCount::new(count),
             })
             .await
     }
@@ -1537,7 +1532,7 @@ impl CoreInterface {
                 sessid: self.sessid,
                 core: self.core,
                 address,
-                count: count as u32,
+                count: ReadCount::new(count),
             })
             .await
     }
@@ -1551,7 +1546,7 @@ impl CoreInterface {
                 sessid: self.sessid,
                 core: self.core,
                 address,
-                count: count as u32,
+                count: ReadCount::new(count),
             })
             .await
     }
@@ -1565,7 +1560,7 @@ impl CoreInterface {
                 sessid: self.sessid,
                 core: self.core,
                 address,
-                count: count as u32,
+                count: ReadCount::new(count),
             })
             .await
     }
@@ -1777,6 +1772,15 @@ impl CoreInterface {
             .await
     }
 
+    /// Dump the halted core server-side with the default memory ranges: all RAM, the System
+    /// Control Space on Cortex-M, and the memory that variables point at. Also returns the ranges
+    /// that the dump left out, with the reason.
+    pub async fn dump_core_default(&self) -> Result<WireDefaultCoreDump, ClientError> {
+        self.client
+            .send_resp::<CoreDumpDefaultEndpoint, _>(&self.access_request())
+            .await
+    }
+
     /// Dump the core (registers + the supplied memory ranges) server-side and
     /// return the wire fields so the caller can reconstruct a `CoreDump`.
     pub async fn dump_core(
@@ -1787,7 +1791,7 @@ impl CoreInterface {
             .send_resp::<CoreDumpEndpoint, _>(&CoreDumpRequest {
                 sessid: self.sessid,
                 core: self.core,
-                ranges,
+                ranges: ReadRanges::new(ranges),
             })
             .await
     }
@@ -1805,14 +1809,14 @@ impl CoreInterface {
     }
 
     /// Kick off a single embedded-test case server-side: run until the
-    /// `GetCommandLine` semihosting call, write `run_addr {address}` as the
-    /// command line, then resume. Used by the DAP REPL `test run` command.
-    pub async fn kickoff_test(&self, address: u64) -> Result<(), ClientError> {
+    /// `GetCommandLine` semihosting call, write the command line that selects
+    /// `test`, then resume. Used by the DAP REPL `test run` command.
+    pub async fn kickoff_test(&self, test: Test) -> Result<(), ClientError> {
         self.client
             .send_resp::<TestKickoffEndpoint, _>(&TestKickoffRequest {
                 sessid: self.sessid,
                 core: self.core,
-                address,
+                test,
             })
             .await
     }

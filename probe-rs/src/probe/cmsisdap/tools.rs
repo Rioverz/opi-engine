@@ -28,7 +28,7 @@ pub fn list_cmsisdap_devices() -> Vec<ProbeListItem> {
     tracing::debug!("Searching for CMSIS-DAP probes using nusb");
 
     #[cfg_attr(not(feature = "cmsisdap_v1"), expect(unused_mut))]
-    let mut probes: Vec<ProbeListItem> = match nusb::list_devices().wait() {
+    let mut probes: Vec<ProbeListItem> = match crate::probe::usb_util::list_usb_devices() {
         Ok(devices) => devices
             .flat_map(|device| {
                 // A single USB device can yield multiple entries (v1/v2 interfaces); give each
@@ -416,6 +416,10 @@ pub fn open_device_from_selector(
     // try to open that.
     #[cfg(feature = "cmsisdap_v1")]
     let mut hid_device_info = None;
+    // The serial numbers of the probes with a busy v2 interface. Opening one of them over HID
+    // would give it a second user.
+    #[cfg(feature = "cmsisdap_v1")]
+    let mut held = Vec::new();
     // Why a v2 interface could not be claimed, reported if no mode opens the
     // probe.
     let mut claim_error = None;
@@ -426,7 +430,7 @@ pub fn open_device_from_selector(
     // Try using nusb to open a v2 device. This might fail if
     // the device does not support v2 operation or due to driver
     // or permission issues with opening bulk devices.
-    match nusb::list_devices().wait() {
+    match crate::probe::usb_util::list_usb_devices() {
         Ok(devices) => {
             let devices: Vec<_> = devices.collect();
 
@@ -460,13 +464,18 @@ pub fn open_device_from_selector(
                             return Ok((opened, device.product_string().map(str::to_owned)));
                         }
                         V2Open::NotOpened(error) => {
-                            if error.is_some() {
-                                claim_error = error;
-                            }
                             #[cfg(feature = "cmsisdap_v1")]
+                            if error
+                                .as_ref()
+                                .is_some_and(crate::probe::usb_util::is_busy_io)
                             {
+                                held.push(device.serial_number().unwrap_or("").to_owned());
+                            } else {
                                 // Otherwise, save as a potential CMSIS-DAP v1 HID device and continue.
                                 hid_device_info = Some(device_info);
+                            }
+                            if error.is_some() {
+                                claim_error = error;
                             }
                         }
                     }
@@ -494,8 +503,18 @@ pub fn open_device_from_selector(
         return Err(not_opened(claim_error));
     }
 
+    // The HID open does not compare the interface or the location, so while the selected probe is
+    // held it could take another one.
     #[cfg(feature = "cmsisdap_v1")]
-    v1::open_device(selector, hid_device_info).map_err(|error| match error {
+    if !held.is_empty()
+        && hid_device_info.is_none()
+        && (selector.interface.is_some() || selector.usb_location.is_some())
+    {
+        return Err(not_opened(claim_error));
+    }
+
+    #[cfg(feature = "cmsisdap_v1")]
+    v1::open_device(selector, hid_device_info, &held).map_err(|error| match error {
         ProbeCreationError::NotFound => not_opened(claim_error),
         error => error,
     })
@@ -524,40 +543,26 @@ fn is_known_cmsis_dap_dev(device: &DeviceInfo) -> bool {
 
 const MICROBIT: &str = "BBC micro:bit CMSIS-DAP";
 
+/// Start of the XDS110 product string, for example "XDS110 (03.00.00.45) Embed with CMSIS-DAP".
+const XDS110: &str = "XDS110 (";
+
 /// Whether newer firmware can make a probe that loses replies faster.
 ///
-/// A deeper queue does not make the micro:bit faster, and no DAPLink release changes this.
+/// A deeper queue does not make the micro:bit faster, and no DAPLink release changes this. No
+/// XDS110 firmware release fixes it either.
 pub(super) fn firmware_update_helps(product: &str) -> bool {
-    product != MICROBIT
+    product != MICROBIT && !product.starts_with(XDS110)
 }
 
 /// Whether the probe loses replies when it gets more than one request at a time.
 ///
-/// XDS110 firmware 3.0.0.22 reports 64 packet buffers, but drops some of the replies to parallel
-/// `DAP_TransferBlock` reads. Firmware 3.0.0.45 keeps all of them. The XDS110 shows its firmware
-/// version in the product string, for example "XDS110 (03.00.00.22) Embed with CMSIS-DAP".
+/// The XDS110 reports 64 packet buffers, but drops or holds back replies to parallel requests.
+/// Firmware 3.0.0.43 and 3.0.0.45 do this alike, over HID and over bulk.
 ///
 /// The micro:bit V2.21 with DAPLink 0257 reports 8 packet buffers, but drops replies with 3 or more
 /// requests in flight.
 pub(super) fn loses_pipelined_replies(product: &str) -> bool {
-    if product == "IFMCU CMSIS-DAP" || product == MICROBIT {
-        return true;
-    }
-
-    let Some(version) = product
-        .strip_prefix("XDS110 (")
-        .and_then(|rest| rest.split_once(')'))
-        .map(|(version, _)| version)
-    else {
-        return false;
-    };
-
-    let parts = version
-        .split('.')
-        .map(str::parse::<u8>)
-        .collect::<Result<Vec<_>, _>>();
-
-    matches!(parts.as_deref(), Ok(parts) if parts < [3, 0, 0, 45].as_slice())
+    product == "IFMCU CMSIS-DAP" || product == MICROBIT || product.starts_with(XDS110)
 }
 
 #[cfg(test)]
@@ -565,13 +570,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn old_xds110_firmware_loses_pipelined_replies() {
-        assert!(loses_pipelined_replies(
-            "XDS110 (03.00.00.22) Embed with CMSIS-DAP"
-        ));
-        assert!(!loses_pipelined_replies(
-            "XDS110 (03.00.00.45) Embed with CMSIS-DAP"
-        ));
+    fn every_xds110_firmware_loses_pipelined_replies() {
+        for product in [
+            "XDS110 (03.00.00.22) Embed with CMSIS-DAP",
+            "XDS110 (03.00.00.45) Embed with CMSIS-DAP",
+        ] {
+            assert!(loses_pipelined_replies(product));
+            assert!(!firmware_update_helps(product));
+        }
         assert!(!loses_pipelined_replies("DAPLink CMSIS-DAP"));
     }
 

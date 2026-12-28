@@ -11,7 +11,7 @@ use nusb::{
 };
 
 use crate::probe::{
-    DebugProbeError, DebugProbeSelector, ProbeCreationError, UsbSelector,
+    DebugProbeError, ProbeCreationError, UsbSelector,
     glasgow::mux::{DiscoveryError, hexdump},
 };
 
@@ -26,12 +26,8 @@ pub struct GlasgowUsbDevice {
 }
 
 impl GlasgowUsbDevice {
-    pub fn new_from_selector(selector: &DebugProbeSelector) -> Result<Self, ProbeCreationError> {
-        // Probes of this driver are selected by VID:PID; other selectors are for other drivers.
-        let DebugProbeSelector::Usb(selector) = selector else {
-            Err(ProbeCreationError::NotFound)?
-        };
-        if selector.vendor_id != VID_QIHW && selector.product_id != PID_GLASGOW {
+    pub fn new_from_selector(selector: &UsbSelector) -> Result<Self, ProbeCreationError> {
+        if selector.vendor_id != VID_QIHW || selector.product_id != PID_GLASGOW {
             Err(ProbeCreationError::NotFound)?
         }
         let Some(serial) = selector.serial_number.as_ref() else {
@@ -52,8 +48,7 @@ impl GlasgowUsbDevice {
             serial_number: Some(serial.to_owned()),
             ..selector.clone()
         };
-        let device_info = nusb::list_devices()
-            .wait()
+        let device_info = crate::probe::usb_util::list_usb_devices()
             .map_err(|e| ProbeCreationError::Usb(e.into()))?
             .find(|device| selector.matches(device))
             .ok_or(ProbeCreationError::NotFound)?;

@@ -1,12 +1,92 @@
 //! USB bulk transfer and USB serial port utilities.
 
+use super::DebugProbeError;
 use nusb::{
-    Endpoint, Interface,
+    Endpoint, Interface, MaybeFuture,
     transfer::{Buffer, Bulk, In, Out},
 };
 use serialport::{SerialPortType, UsbPortInfo};
+use std::cell::RefCell;
 use std::fmt::Write;
 use std::{io, time::Duration};
+
+/// The Windows error code `ERROR_ACCESS_DENIED`.
+const WINDOWS_ACCESS_DENIED: u32 = 5;
+
+/// Returns `true` if `error` comes from nusb and says that the interface is in use, or that
+/// Windows denies access to it.
+pub(crate) fn is_busy_io(error: &io::Error) -> bool {
+    nusb_error(error).is_some_and(|e| is_busy(cfg!(windows), e.kind(), e.os_error()))
+}
+
+/// Returns the nusb error that `error` was made from.
+fn nusb_error(error: &io::Error) -> Option<&nusb::Error> {
+    error.get_ref()?.downcast_ref()
+}
+
+fn is_busy(windows: bool, kind: nusb::ErrorKind, os_error: Option<u32>) -> bool {
+    // On Windows, nusb reports the denied access of a held interface as `Other`.
+    kind == nusb::ErrorKind::Busy
+        || (windows && kind == nusb::ErrorKind::Other && os_error == Some(WINDOWS_ACCESS_DENIED))
+}
+
+/// Returns the error of a failed interface claim, made by `advise` unless the interface is busy.
+///
+/// `advise` adds driver advice, and a held interface is not a driver problem.
+pub(crate) fn claim_error(
+    error: nusb::Error,
+    advise: impl FnOnce(io::Error) -> DebugProbeError,
+) -> DebugProbeError {
+    let error = error.into();
+    if is_busy_io(&error) {
+        DebugProbeError::Usb(error)
+    } else {
+        advise(error)
+    }
+}
+
+thread_local! {
+    /// The USB devices that the [`DeviceSnapshot`] of this thread holds.
+    static USB_DEVICES: RefCell<Option<Vec<nusb::DeviceInfo>>> = const { RefCell::new(None) };
+
+    /// The USB serial ports that the [`DeviceSnapshot`] of this thread holds.
+    static USB_SERIAL_PORTS: RefCell<Option<Vec<UsbSerialPort>>> = const { RefCell::new(None) };
+}
+
+/// A snapshot of the USB devices and USB serial ports on the system.
+///
+/// Until it is dropped, [`list_usb_devices`] and [`usb_serial_ports`] return the same devices
+/// to every caller on this thread.
+pub(crate) struct DeviceSnapshot(());
+
+impl DeviceSnapshot {
+    /// Lists the USB devices. The first call to [`usb_serial_ports`] lists the serial ports.
+    pub(crate) fn take() -> Self {
+        // If listing fails, each caller of `list_usb_devices` lists again and reports the error.
+        if let Ok(devices) = nusb::list_devices().wait() {
+            USB_DEVICES.set(Some(devices.collect()));
+        }
+        Self(())
+    }
+}
+
+impl Drop for DeviceSnapshot {
+    fn drop(&mut self) {
+        USB_DEVICES.set(None);
+        USB_SERIAL_PORTS.set(None);
+    }
+}
+
+/// Lists the USB devices on the system.
+///
+/// While the probe lister lists or opens a probe, returns the devices that the lister found.
+pub fn list_usb_devices() -> Result<impl Iterator<Item = nusb::DeviceInfo>, nusb::Error> {
+    let devices = match USB_DEVICES.with_borrow(Clone::clone) {
+        Some(devices) => devices,
+        None => nusb::list_devices().wait()?.collect(),
+    };
+    Ok(devices.into_iter())
+}
 
 /// Encode a usb serial number as a hex
 pub(crate) fn to_hex(s: &str) -> String {
@@ -173,6 +253,32 @@ impl UsbSerialPort {
         self.info.serial_number.as_deref()
     }
 
+    /// Returns the serial number of the one of `devices` that this port belongs to.
+    ///
+    /// Unlike [`serial_number`](Self::serial_number), returns `None` for a device without a
+    /// serial number on Windows too.
+    pub fn device_serial_number(&self, devices: &[nusb::DeviceInfo]) -> Option<String> {
+        let serial_numbers = devices
+            .iter()
+            .filter(|device| {
+                (device.vendor_id(), device.product_id()) == (self.info.vid, self.info.pid)
+            })
+            .filter_map(|device| device.serial_number());
+        self.find_serial_number(serial_numbers).map(str::to_string)
+    }
+
+    /// Returns the one of `serial_numbers`, read from USB devices, that this port reports.
+    fn find_serial_number<'a>(
+        &self,
+        mut serial_numbers: impl Iterator<Item = &'a str>,
+    ) -> Option<&'a str> {
+        // On Windows, the reported number comes from the instance ID. For a device without a
+        // serial number, it is a number that Windows made up.
+        let reported = self.serial_number().filter(|number| !number.is_empty())?;
+        // Windows can change the case of the number in the instance ID.
+        serial_numbers.find(|number| number.eq_ignore_ascii_case(reported))
+    }
+
     /// The FTDI driver on Windows does not report the interface. It adds the channel letter to
     /// the serial number, for example `FT1234B` for channel B of `FT1234`. Returns the serial
     /// number without the letter, and the interface number of the channel.
@@ -204,7 +310,11 @@ fn interface_from_port_name(port_name: &str) -> Option<u8> {
 ///
 /// On macOS, lists only `/dev/cu.*` ports, because each port also has a `/dev/tty.*` copy.
 pub(crate) fn usb_serial_ports() -> Result<Vec<UsbSerialPort>, serialport::Error> {
-    let ports = serialport::available_ports()?
+    if let Some(ports) = USB_SERIAL_PORTS.with_borrow(Clone::clone) {
+        return Ok(ports);
+    }
+
+    let ports: Vec<_> = serialport::available_ports()?
         .into_iter()
         .filter(|port| !cfg!(target_os = "macos") || port.port_name.contains("/cu."))
         .filter_map(|port| match port.port_type {
@@ -218,6 +328,11 @@ pub(crate) fn usb_serial_ports() -> Result<Vec<UsbSerialPort>, serialport::Error
             }
         })
         .collect();
+
+    // Keep the ports only while there is a snapshot to clear them.
+    if USB_DEVICES.with_borrow(Option::is_some) {
+        USB_SERIAL_PORTS.set(Some(ports.clone()));
+    }
 
     Ok(ports)
 }
@@ -339,6 +454,20 @@ mod tests {
     }
 
     #[test]
+    fn serial_number_must_belong_to_a_device() {
+        let find = |reported| {
+            let port = port("COM3", reported, None);
+            port.find_serial_number(["", "5c4c19"].into_iter())
+                .map(str::to_string)
+        };
+        assert_eq!(find(Some("5C4C19")).as_deref(), Some("5c4c19"));
+        // Windows reports the start of the instance ID, as in `6&A694CA9&0&2`.
+        assert_eq!(find(Some("6")), None);
+        assert_eq!(find(Some("")), None);
+        assert_eq!(find(None), None);
+    }
+
+    #[test]
     fn port_without_interface_matches_every_interface() {
         let filter = UsbSerialFilter {
             interface: Some(1),
@@ -396,6 +525,46 @@ mod tests {
         };
         assert!(filter.matches(&port("COM3", None, Some(255))));
         assert!(!filter.matches(&port("COM3", None, Some(0))));
+    }
+
+    #[test]
+    fn only_a_held_interface_is_busy() {
+        use nusb::ErrorKind;
+
+        for windows in [false, true] {
+            assert!(is_busy(windows, ErrorKind::Busy, None));
+            assert!(is_busy(windows, ErrorKind::Busy, Some(16)));
+
+            // Access denied means a held interface only as the Windows OS code.
+            assert_eq!(is_busy(windows, ErrorKind::Other, Some(5)), windows);
+            assert!(!is_busy(windows, ErrorKind::PermissionDenied, Some(5)));
+
+            assert!(!is_busy(windows, ErrorKind::Other, Some(31)));
+            assert!(!is_busy(windows, ErrorKind::Other, None));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claim_error_that_is_not_busy_gets_the_driver_advice() {
+        // A file that is no USB device makes nusb return an error of its own.
+        let nusb_failure = || {
+            let file = std::fs::File::open("/dev/null").unwrap();
+            nusb::Device::from_fd(file.into()).wait().unwrap_err()
+        };
+        let kind = nusb_failure().kind();
+
+        let error = io::Error::from(nusb_failure());
+        assert_eq!(nusb_error(&error).map(nusb::Error::kind), Some(kind));
+        assert!(!is_busy_io(&error));
+        assert!(!DebugProbeError::Usb(error).is_busy());
+        assert!(nusb_error(&io::ErrorKind::ResourceBusy.into()).is_none());
+
+        let advised = claim_error(nusb_failure(), |error| {
+            assert!(nusb_error(&error).is_some());
+            DebugProbeError::Other("advice".to_string())
+        });
+        assert!(matches!(advised, DebugProbeError::Other(text) if text == "advice"));
     }
 
     #[test]

@@ -25,7 +25,7 @@ use crate::{
     config::{
         DebugSequence, MemoryApExt, RegistryError, Target, TargetSelector, registry::Registry,
     },
-    core::{Architecture, CombinedCoreState, SpecificCoreState},
+    core::{Architecture, CombinedCoreState, CommonCoreState},
     flashing::FlashError,
     memory_port::MemoryAccessPort,
     probe::{
@@ -201,14 +201,14 @@ impl Session {
             .iter()
             .enumerate()
             .map(|(id, core)| {
-                Core::create_state(
+                CombinedCoreState::new(
                     id,
                     core.core_access_options.clone(),
                     &target,
                     core.core_type,
                 )
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
 
         // Use ARM DAP path when the target connects via SWD/DAP: either ARM cores or RISC-V cores
         // over mem-AP (e.g. RP235x_riscv).
@@ -218,7 +218,7 @@ impl Session {
             Self::attach_jtag(probe, target, attach_method, permissions, cores)?
         };
 
-        session.clear_all_hw_breakpoints()?;
+        session.clear_at_attach()?;
 
         Ok(session)
     }
@@ -308,7 +308,12 @@ impl Session {
             {
                 for core in &cores {
                     if core.is_arm_core() {
-                        core.arm_reset_catch_set(&mut **interface)?;
+                        match core.arm_reset_catch_set(&mut **interface) {
+                            // A core without an AP, for example one that is not powered or
+                            // booted yet, cannot catch the reset. Attach reports it disabled.
+                            Err(Error::Arm(ArmError::ApDoesNotExist(_))) => {}
+                            result => result?,
+                        }
                     }
                 }
 
@@ -358,9 +363,12 @@ impl Session {
                     if !session.cores[core_id].is_arm_core() {
                         continue;
                     }
-                    let mut core = session
-                        .core(core_id)
-                        .inspect_err(|e| tracing::error!("Unable to get core {core_id}: {e}"))?;
+                    let mut core = match session.core(core_id) {
+                        Err(Error::CoreDisabled(_)) => continue,
+                        result => result.inspect_err(|e| {
+                            tracing::error!("Unable to get core {core_id}: {e}")
+                        })?,
+                    };
 
                     core.wait_for_core_halted(Duration::from_millis(100))
                         .inspect_err(|e| {
@@ -517,13 +525,7 @@ impl Session {
 
             interfaces[iface_idx] = match core_arch {
                 Architecture::Riscv => {
-                    let factory = probe.try_get_riscv_interface_builder()?;
-                    let mut state = factory.create_state();
-                    {
-                        let mut interface = factory.attach_auto(&target, &mut state)?;
-                        interface.enter_debug_mode()?;
-                    }
-
+                    let state = Self::riscv_interface_state(&mut probe, &target, iface_idx)?;
                     JtagInterface::Riscv(Box::new(state))
                 }
                 Architecture::Xtensa => {
@@ -560,6 +562,24 @@ impl Session {
         };
 
         Ok(session)
+    }
+
+    /// Connects to the RISC-V debug module behind JTAG TAP `tap`.
+    fn riscv_interface_state(
+        probe: &mut Probe,
+        target: &Target,
+        tap: usize,
+    ) -> Result<RiscvDebugInterfaceState, Error> {
+        // The interface talks to the selected TAP.
+        if let Some(mut chain) = probe.try_as_jtag_chain() {
+            chain.select(tap)?;
+        }
+        let factory = probe.try_get_riscv_interface_builder()?;
+        let mut state = factory.create_state();
+        factory
+            .attach_auto(target, &mut state)?
+            .enter_debug_mode()?;
+        Ok(state)
     }
 
     /// Automatically open a probe with the given session config.
@@ -936,20 +956,13 @@ impl Session {
         Ok(())
     }
 
-    /// Returns the Cortex-M state cache of a core, or `None` if it is not M-profile.
-    pub(crate) fn cortex_m_state_mut(&mut self, core_index: usize) -> Option<&mut CortexMState> {
-        match &mut self.cores.get_mut(core_index)?.specific_state {
-            SpecificCoreState::Armv6m(state)
-            | SpecificCoreState::Armv7m(state)
-            | SpecificCoreState::Armv7em(state)
-            | SpecificCoreState::Armv8m(state) => Some(state),
-            SpecificCoreState::Armv7a(_)
-            | SpecificCoreState::Armv7r(_)
-            | SpecificCoreState::Armv8a(_)
-            | SpecificCoreState::Riscv(_)
-            | SpecificCoreState::Riscv64(_)
-            | SpecificCoreState::Xtensa(_) => None,
-        }
+    /// Returns the Cortex-M state cache and the common state of a core, or `None` if it is
+    /// not M-profile.
+    pub(crate) fn cortex_m_state_mut(
+        &mut self,
+        core_index: usize,
+    ) -> Option<(&mut CortexMState, &mut CommonCoreState)> {
+        self.cores.get_mut(core_index)?.cortex_m_mut()
     }
 
     /// Check if the connected device has a debug erase sequence defined
@@ -1131,11 +1144,10 @@ impl Session {
         }
     }
 
-    /// Clears all hardware watchpoints on all cores.
+    /// Clears the hardware watchpoints this session set on all cores.
     ///
-    /// Unlike the breakpoint clear, no core is halted: a core reports its watchpoints and has
-    /// them cleared through its debug registers while it runs, and a core without a watchpoint
-    /// implementation reports none.
+    /// No core is halted: a core clears its watchpoints through its debug registers while it
+    /// runs, and a core without a watchpoint implementation has none.
     pub fn clear_all_hw_watchpoints(&mut self) -> Result<(), Error> {
         { 0..self.cores.len() }.try_for_each(|core| match self.core(core) {
             Ok(mut core) => core.clear_all_hw_watchpoints(),
@@ -1164,6 +1176,29 @@ impl Session {
                     Err(err) => Err(err),
                 }
             })
+        })
+    }
+
+    /// The attach clear: the breakpoints of all cores, and the watchpoint units of core 0,
+    /// which a debugger before may have left on, in one halted pass. A failed watchpoint
+    /// clear is logged and the attach goes on.
+    fn clear_at_attach(&mut self) -> Result<(), Error> {
+        self.halted_access(|session| {
+            session.clear_all_hw_breakpoints()?;
+            match session.core(0) {
+                Ok(mut core) => {
+                    if let Err(error) = core.wipe_hw_watchpoints() {
+                        tracing::warn!(
+                            "could not turn off the watchpoint units at attach: {error}"
+                        );
+                    }
+                }
+                Err(Error::CoreDisabled(_)) => {}
+                Err(error) => {
+                    tracing::warn!("could not turn off the watchpoint units at attach: {error}")
+                }
+            }
+            Ok(())
         })
     }
 
@@ -1196,16 +1231,18 @@ const _: fn() = || {
 impl Drop for Session {
     #[tracing::instrument(name = "session_drop", skip(self))]
     fn drop(&mut self) {
-        if let Err(err) = self.clear_all_hw_breakpoints() {
+        // Watchpoints first and with no halt, so a core that cannot be
+        // halted still loses them and none halts a core after this
+        if let Err(err) = self.clear_all_hw_watchpoints() {
             tracing::warn!(
-                "Could not clear all hardware breakpoints: {:?}",
+                "Could not clear all hardware watchpoints: {:?}",
                 anyhow::anyhow!(err)
             );
         }
 
-        if let Err(err) = self.clear_all_hw_watchpoints() {
+        if let Err(err) = self.clear_all_hw_breakpoints() {
             tracing::warn!(
-                "Could not clear all hardware watchpoints: {:?}",
+                "Could not clear all hardware breakpoints: {:?}",
                 anyhow::anyhow!(err)
             );
         }
@@ -1225,7 +1262,8 @@ impl Drop for Session {
 ///
 /// If the selector is [TargetSelector::Unspecified], the target will be looked up in the registry.
 /// If it its [TargetSelector::Auto], probe-rs will try to determine the target automatically, based on
-/// information read from the chip.
+/// information read from the chip. [TargetSelector::AutoOr] looks up its target in the registry if
+/// that fails.
 fn get_target_from_selector(
     target: TargetSelector,
     attach_method: AttachMethod,
@@ -1235,7 +1273,7 @@ fn get_target_from_selector(
     let target = match target {
         TargetSelector::Unspecified(name) => registry.get_target_by_name(name)?,
         TargetSelector::Specified(target) => *target,
-        TargetSelector::Auto => {
+        selector @ (TargetSelector::Auto | TargetSelector::AutoOr(_)) => {
             // At this point we do not know what the target is, so we cannot use the chip specific reset sequence.
             // Thus, we try just using a normal reset for target detection if we want to do so under reset.
             // This can of course fail, but target detection is a best effort, not a guarantee!
@@ -1259,15 +1297,27 @@ fn get_target_from_selector(
                 probe.target_reset_deassert()?;
             }
 
-            if let Some(target) = found_target {
-                target
-            } else {
-                return Err(Error::ChipNotFound(RegistryError::ChipAutodetectFailed));
-            }
+            detected_or_fallback(found_target, selector, registry)?
         }
     };
 
     Ok((probe, target))
+}
+
+/// Returns the detected target, else the fallback of [TargetSelector::AutoOr].
+fn detected_or_fallback(
+    detected: Option<Target>,
+    selector: TargetSelector,
+    registry: &Registry,
+) -> Result<Target, Error> {
+    match (detected, selector) {
+        (Some(target), _) => Ok(target),
+        (None, TargetSelector::AutoOr(name)) => {
+            tracing::info!("No target detected, using {name}");
+            Ok(registry.get_target_by_name(name)?)
+        }
+        (None, _) => Err(Error::ChipNotFound(RegistryError::ChipAutodetectFailed)),
+    }
 }
 
 /// The `Permissions` struct represents what a [Session] is allowed to do with a target.
@@ -1421,5 +1471,52 @@ impl SwoAccess for PlaceholderArmInterface {
 
     fn read_swo_timeout(&mut self, _timeout: Duration) -> Result<Vec<u8>, ArmError> {
         Err(NOT_ATTACHED)
+    }
+}
+
+#[cfg(all(test, feature = "builtin-targets"))]
+mod tests {
+    use super::*;
+    use std::assert_matches;
+
+    #[test]
+    fn detected_target_wins_over_the_fallback() {
+        let registry = Registry::from_builtin_families();
+        let detected = registry.get_target_by_name("STM32G030C6").unwrap();
+
+        let target = detected_or_fallback(
+            Some(detected),
+            TargetSelector::AutoOr("STM32G030C8Tx".to_string()),
+            &registry,
+        )
+        .unwrap();
+
+        assert_eq!(target.name, "STM32G030C6");
+    }
+
+    #[test]
+    fn fallback_is_used_when_nothing_is_detected() {
+        let registry = Registry::from_builtin_families();
+
+        let target = detected_or_fallback(
+            None,
+            TargetSelector::AutoOr("STM32G030C8Tx".to_string()),
+            &registry,
+        )
+        .unwrap();
+
+        assert_eq!(target.name, "STM32G030C8Tx");
+    }
+
+    #[test]
+    fn auto_fails_when_nothing_is_detected() {
+        let registry = Registry::from_builtin_families();
+
+        let result = detected_or_fallback(None, TargetSelector::Auto, &registry);
+
+        assert_matches!(
+            result,
+            Err(Error::ChipNotFound(RegistryError::ChipAutodetectFailed))
+        );
     }
 }

@@ -58,7 +58,7 @@ pub use queue::{
 };
 #[allow(deprecated)]
 pub use queue::{DeferredResultIndex, DeferredResultSet, ErasedQueue, Queue};
-pub use selector::{DebugProbeSelector, TcpAddress, UsbSelector};
+pub use selector::{DebugProbeSelector, DeviceAddress, TcpAddress, UnixAddress, UsbSelector};
 
 pub(crate) use held_reset::{HeldReset, ResetAssertion};
 pub use swd::{
@@ -295,6 +295,19 @@ pub enum DebugProbeError {
 
     /// A timeout occurred during probe operation.
     Timeout,
+}
+
+impl DebugProbeError {
+    /// Returns `true` if a USB interface of the probe could not be claimed because another
+    /// program, a kernel driver or another handle holds it, or Windows denies access to it.
+    pub fn is_busy(&self) -> bool {
+        match self {
+            Self::Usb(e) | Self::ProbeCouldNotBeCreated(ProbeCreationError::Usb(e)) => {
+                usb_util::is_busy_io(e)
+            }
+            _ => false,
+        }
+    }
 }
 
 impl<T: ProbeError> From<T> for DebugProbeError {
@@ -1033,13 +1046,13 @@ pub struct DebugProbeInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProbeTransport {
     /// A USB probe.
-    ///
-    /// Some probes that are not on USB, such as the Linux GPIO and SPI probes and some probes
-    /// reached over TCP, are listed with this variant too for now: with a placeholder VID and PID,
-    /// and their address as the serial number.
     Usb(UsbProbeInfo),
     /// A probe reached over TCP.
     Tcp(TcpAddress),
+    /// A probe reached over a Unix socket.
+    Unix(UnixAddress),
+    /// A device of the host that is not a USB probe.
+    Device(DeviceAddress),
 }
 
 /// A USB debug probe.
@@ -1075,6 +1088,8 @@ impl std::fmt::Display for ProbeTransport {
                 write!(f, ":{}", usb.serial_number.as_deref().unwrap_or(""))
             }
             ProbeTransport::Tcp(address) => address.fmt(f),
+            ProbeTransport::Unix(address) => address.fmt(f),
+            ProbeTransport::Device(address) => address.fmt(f),
         }
     }
 }
@@ -1090,7 +1105,7 @@ impl std::fmt::Display for DebugProbeInfo {
 }
 
 impl DebugProbeInfo {
-    /// Creates a new info struct that uniquely identifies a probe.
+    /// Creates a new info struct that uniquely identifies a USB probe.
     pub fn new<S: Into<String>>(
         identifier: S,
         vendor_id: u16,
@@ -1100,16 +1115,26 @@ impl DebugProbeInfo {
         interface: Option<u8>,
         is_hid_interface: bool,
     ) -> Self {
+        let transport = ProbeTransport::Usb(UsbProbeInfo {
+            vendor_id,
+            product_id,
+            serial_number,
+            interface,
+            is_hid_interface,
+            usb_location: None,
+        });
+        Self::with_transport(identifier, transport, probe_factory)
+    }
+
+    /// Creates a new info struct for the probe that `transport` reaches.
+    pub fn with_transport(
+        identifier: impl Into<String>,
+        transport: ProbeTransport,
+        probe_factory: &'static dyn ProbeFactory,
+    ) -> Self {
         Self {
             identifier: identifier.into(),
-            transport: ProbeTransport::Usb(UsbProbeInfo {
-                vendor_id,
-                product_id,
-                serial_number,
-                interface,
-                is_hid_interface,
-                usb_location: None,
-            }),
+            transport,
             probe_factory,
         }
     }

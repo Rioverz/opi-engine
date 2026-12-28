@@ -6,11 +6,11 @@ use anyhow::{Context, anyhow, bail, ensure};
 use linkme::distributed_slice;
 use probe_rs::{
     Core, CoreStatus, CoreType, HaltReason, MemoryInterface, RegisterId, RegisterValue, Session,
-    config::{MemoryRange, MemoryRegion, SectorInfo},
+    config::{MemoryRange, MemoryRegion, Registry, SectorInfo},
     flashing::{
-        DownloadOptions, EraseOptions, FlashAlgorithm, FlashError, FlashProgress, ImageLoader,
-        download_file_with_options, erase, erase_all, erase_all_with_options, erase_with_options,
-        image_format,
+        DownloadOptions, EraseOptions, FlashAlgorithm, FlashError, FlashProgress, ImageContext,
+        ImageLoader, download_file_with_options, erase, erase_all, erase_all_with_options,
+        erase_with_options, image_format,
     },
 };
 
@@ -572,7 +572,8 @@ fn read_sector(setup: &EraseSetup, session: &mut Session) -> anyhow::Result<Vec<
 
 fn download(session: &mut Session, binary: &Path, options: DownloadOptions) -> anyhow::Result<()> {
     let loader = image_loader(session)?;
-    download_file_with_options(session, binary, loader, options)?;
+    let registry = Registry::from_builtin_families();
+    download_file_with_options(session, &registry, binary, loader, options)?;
     Ok(())
 }
 
@@ -640,7 +641,9 @@ fn free_sector(
 
     let mut loader = session.target().flash_loader();
     let format = image_loader(session)?;
-    loader.load_image(session, &mut File::open(binary)?, format, None)?;
+    let registry = Registry::from_builtin_families();
+    let mut context = ImageContext::new(session, &registry);
+    loader.load_image(&mut context, &mut File::open(binary)?, format, None)?;
     let sector_range = sector.base_address..sector.base_address + sector.size;
     let used = loader.data().any(|(address, data)| {
         address < sector_range.end && address + data.len() as u64 > sector_range.start

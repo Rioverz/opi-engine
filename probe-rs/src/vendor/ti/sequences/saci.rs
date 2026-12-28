@@ -8,7 +8,7 @@ use bitfield::bitfield;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::architecture::arm::DapAccess;
+use crate::architecture::arm::{ArmDebugInterface, DapAccess};
 use crate::architecture::arm::{ArmError, FullyQualifiedApAddress};
 
 // ---- Access port selection --------------------------------------------------
@@ -80,10 +80,10 @@ bitfield! {
     #[derive(Copy, Clone)]
     struct TxCtrlRegister(pub u32);
     impl Debug;
-    /// TX data register is full; wait before writing another word.
+    /// TX data register is full. A word written now replaces the waiting word.
     ///
     /// 0: TXD ready for a new word.
-    /// 1: TXD full, poll until clear.
+    /// 1: TXD full.
     pub txd_full, _: 0;
     /// Command Start bit. Must be set before the first word of each new command.
     pub cmd_start, set_cmd_start: 1;
@@ -114,6 +114,8 @@ bitfield! {
     /// 0: RXD empty.
     /// 1: RXD has a word ready to read.
     pub rxd_ready, _: 0;
+    /// The ROM is still processing the command.
+    pub cmd_working, _: 2;
 }
 
 impl RxCtrlRegister {
@@ -158,6 +160,10 @@ pub mod cmd {
     pub const FLASH_ERASE_MAIN_APP: u32 = 0x1C;
     /// No operation.
     pub const MISC_NO_OPERATION: u32 = 0x01;
+    /// Provision or reprogram the HSM firmware (CC27xx only).
+    pub const HSM_FW_PROVISION: u32 = 0x21;
+    /// Read the HSM firmware's system information.
+    pub const HSM_GET_SYS_INFO: u32 = 0x22;
 }
 
 // ---- SEC-AP register offsets ------------------------------------------------
@@ -208,6 +214,14 @@ pub enum SaciResult {
     Crc32Mismatch = 0x87,
     /// Blank check failed (flash not erased).
     BlankCheckFailed = 0x89,
+    /// The HSM failed to boot.
+    HsmBootFailed = 0x8E,
+    /// HSM firmware update failed: invalid header.
+    HsmFwHeaderInvalid = 0x8F,
+    /// HSM firmware update failed: invalid version (anti-rollback).
+    HsmFwVersionInvalid = 0x90,
+    /// HSM firmware update failed: signature verification or decryption.
+    HsmFwCryptoFail = 0x91,
     /// Unrecognised result code.
     Unknown = 0xFF,
 }
@@ -225,6 +239,10 @@ impl From<u8> for SaciResult {
             0x86 => SaciResult::NotAllowed,
             0x87 => SaciResult::Crc32Mismatch,
             0x89 => SaciResult::BlankCheckFailed,
+            0x8E => SaciResult::HsmBootFailed,
+            0x8F => SaciResult::HsmFwHeaderInvalid,
+            0x90 => SaciResult::HsmFwVersionInvalid,
+            0x91 => SaciResult::HsmFwCryptoFail,
             _ => SaciResult::Unknown,
         }
     }
@@ -259,6 +277,20 @@ pub fn poll_rx_ctrl(interface: &mut dyn DapAccess, timeout: Duration) -> Result<
     }
 }
 
+/// Poll RX_CTRL until the ROM is done with the words it has received, or the timeout elapses.
+fn poll_cmd_working(interface: &mut dyn DapAccess, timeout: Duration) -> Result<(), ArmError> {
+    let start = Instant::now();
+    loop {
+        if !RxCtrlRegister::read(interface)?.cmd_working() {
+            return Ok(());
+        }
+        if start.elapsed() >= timeout {
+            return Err(ArmError::Timeout);
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Send a single-word SACI command (e.g. DEBUG_EXIT_SACI_HALT).
 pub fn send_command(interface: &mut dyn DapAccess, command: u32) -> Result<(), ArmError> {
     let sec_ap: FullyQualifiedApAddress = ApSel::SecAp.into();
@@ -278,12 +310,13 @@ pub fn send_command(interface: &mut dyn DapAccess, command: u32) -> Result<(), A
 
 /// Send a multi-word SACI command sequence.
 ///
-/// Follows the OpenOCD cc_lpf3_saci_send_cmd protocol:
+/// Follows the host protocol in the TRM:
 ///   1. Poll TXD_FULL clear.
 ///   2. Set CMD_START in TX_CTRL, write words\[0\].
-///   3. Clear CMD_START.
-///   4. For each subsequent word: poll TXD_FULL clear, write word.
-///   5. Final poll to confirm the last word was consumed.
+///   3. Poll TXD_FULL clear, clear CMD_START.
+///   4. Write words\[1\], and poll TXD_FULL clear.
+///   5. Write the other words in one block, without a poll between them.
+///   6. Final poll to confirm the last word was consumed.
 pub fn send_words(
     interface: &mut dyn DapAccess,
     words: &[u32],
@@ -309,17 +342,36 @@ pub fn send_words(
         // sending continuation words.
         poll_tx_ctrl(interface, timeout)?;
         interface.write_raw_ap_register(&sec_ap, regs::TX_CTRL, 0)?;
+    }
 
-        for &word in &words[1..] {
+    send_more_words(interface, &words[1..], timeout)
+}
+
+/// Send more words of the current SACI command, after [`send_words`] started it.
+///
+/// Writes the first word, polls TXD_FULL clear, then writes the other words in one block, without
+/// a poll between them. The caller must have seen TXD_FULL clear: only the host sets it.
+pub fn send_more_words(
+    interface: &mut dyn DapAccess,
+    words: &[u32],
+    timeout: Duration,
+) -> Result<(), ArmError> {
+    let sec_ap: FullyQualifiedApAddress = ApSel::SecAp.into();
+
+    if let Some((&first, rest)) = words.split_first() {
+        interface.write_raw_ap_register(&sec_ap, regs::TX_DATA, first)?;
+
+        if !rest.is_empty() {
+            // The ROM reads each later word before the next one arrives, so the TRM needs no poll
+            // between them. A word written while TXD is full replaces the waiting word. The ROM
+            // then gets too few words and does not respond.
             poll_tx_ctrl(interface, timeout)?;
-            interface.write_raw_ap_register(&sec_ap, regs::TX_DATA, word)?;
+            interface.write_raw_ap_register_repeated(&sec_ap, regs::TX_DATA, rest)?;
         }
     }
 
     // Final poll to confirm the last word has been consumed.
-    poll_tx_ctrl(interface, timeout)?;
-
-    Ok(())
+    poll_tx_ctrl(interface, timeout)
 }
 
 /// Read one response word from the device.
@@ -401,6 +453,165 @@ pub fn wait_for_device_status(
             return Err(ArmError::Timeout);
         }
         thread::sleep(Duration::from_millis(1));
+    }
+}
+
+// ---- Flash commands ---------------------------------------------------------
+
+/// FLASH_ERASE_CHIP, FLASH_ERASE_MAIN_APP: keep the sectors that the CCFG retains.
+const RETAIN_SECTORS: u32 = 1 << 0;
+/// FLASH_VERIFY_CCFG_SECTOR: skip the CRC check of the user record.
+const SKIP_USER_RECORD: u32 = 1 << 1;
+/// FLASH_VERIFY_CCFG_SECTOR: check that the sector is blank.
+const BLANK_CHECK: u32 = 1 << 15;
+
+/// The answer to a SACI erase command.
+#[derive(Debug)]
+pub struct Erased {
+    /// The result code.
+    pub result: SaciResult,
+    /// The chipEraseRetain masks of the sectors that the erase kept.
+    pub retained: Vec<u32>,
+}
+
+/// Sends a SACI erase command and returns its result.
+pub fn erase_command(
+    interface: &mut dyn DapAccess,
+    command: u32,
+    parameters: u32,
+) -> Result<Erased, ArmError> {
+    let words = [make_header(command, parameters), cmd::FLASH_KEY];
+    send_words(interface, &words, Duration::from_millis(200))?;
+
+    // An erase answers within about 35 ms, or never: see `erase_chip`.
+    let response = read_response(interface, Duration::from_millis(500))?;
+    // The retained sector masks follow.
+    let mut retained = Vec::new();
+    for _ in 0..response >> 24 {
+        let mask = read_response(interface, Duration::from_millis(100))?;
+        tracing::debug!("CC23xx/CC27xx: retained sectors {mask:#010x}");
+        retained.push(mask);
+    }
+    Ok(Erased {
+        result: SaciResult::from(((response >> 16) & 0xFF) as u8),
+        retained,
+    })
+}
+
+/// Erases the chip as the SACI download path does, keeping the sectors that the CCFG retains
+/// when possible.
+pub fn erase_chip(interface: &mut dyn ArmDebugInterface) -> Result<Erased, ArmError> {
+    // Retaining sectors needs a valid CCFG. With an invalid one, the ROM doesn't refuse the
+    // option: it erases the sectors too.
+    if ccfg_is_valid(interface)? {
+        tracing::info!(
+            "CC23xx/CC27xx: erasing the chip, keeping the sectors that the CCFG retains"
+        );
+        match erase_command(interface, cmd::FLASH_ERASE_CHIP, RETAIN_SECTORS) {
+            // The CC23x0 ROM never answers when CCFG chipEraseRetain.mainSectors32_255 has a bit
+            // clear that the flash does not have (31:28 on CC23x0R5, 31:12 on CC23x0R2). It finds
+            // this before it erases anything.
+            Err(ArmError::Timeout) => {
+                tracing::warn!(
+                    "CC23xx/CC27xx: no answer to the chip erase with retain (on CC23x0, CCFG \
+                     chipEraseRetain.mainSectors32_255 has reserved bits clear), erasing the \
+                     application sectors"
+                );
+                reset_device(interface);
+                interface.reinitialize()?;
+                erase_main_app(interface)
+            }
+            result => result,
+        }
+    } else if ccfg_is_blank(interface)? {
+        tracing::info!("CC23xx/CC27xx: no CCFG, erasing the application sectors");
+        erase_main_app(interface)
+    } else {
+        tracing::warn!("CC23xx/CC27xx: invalid CCFG, erasing the retained sectors too");
+        erase_command(interface, cmd::FLASH_ERASE_CHIP, 0)
+    }
+}
+
+/// Erases the application sectors, which never erases the HSM firmware. Parts without an HSM don't
+/// have the command: erases the chip there.
+fn erase_main_app(interface: &mut dyn DapAccess) -> Result<Erased, ArmError> {
+    match erase_command(interface, cmd::FLASH_ERASE_MAIN_APP, 0)? {
+        Erased {
+            result: SaciResult::InvalidCmdId,
+            ..
+        } => {
+            tracing::info!("CC23xx/CC27xx: no FLASH_ERASE_MAIN_APP, erasing the chip");
+            erase_command(interface, cmd::FLASH_ERASE_CHIP, 0)
+        }
+        erased => Ok(erased),
+    }
+}
+
+/// The result of a FLASH_VERIFY_CCFG_SECTOR check with `parameters`.
+fn verify_ccfg(interface: &mut dyn DapAccess, parameters: u32) -> Result<SaciResult, ArmError> {
+    let header = make_header(cmd::FLASH_VERIFY_CCFG_SECTOR, parameters);
+    send_words(interface, &[header, 0, 0, 0, 0], Duration::from_millis(200))?;
+    let response = read_response(interface, Duration::from_secs(5))?;
+    Ok(SaciResult::from(((response >> 16) & 0xFF) as u8))
+}
+
+/// Whether the CCFG sector is blank.
+fn ccfg_is_blank(interface: &mut dyn DapAccess) -> Result<bool, ArmError> {
+    Ok(verify_ccfg(interface, BLANK_CHECK)? == SaciResult::Success)
+}
+
+/// Whether the CCFG is valid: its embedded CRCs match, apart from the user record's.
+///
+/// NOT_ALLOWED means that the FCFG, the SCFG or a valid CCFG forbids flash verify, so the check
+/// can't tell. That counts as valid: with an invalid CCFG, the ROM ignores the retain option.
+fn ccfg_is_valid(interface: &mut dyn DapAccess) -> Result<bool, ArmError> {
+    Ok(matches!(
+        verify_ccfg(interface, SKIP_USER_RECORD)?,
+        SaciResult::Success | SaciResult::NotAllowed
+    ))
+}
+
+/// Provisions the HSM firmware with HSM_FW_PROVISION: the command word and the image size in
+/// words, then the image once the ROM has processed them. It must run before the HSM boots, so as
+/// the first command of the SACI session.
+pub fn provision_hsm(interface: &mut dyn DapAccess, image: &[u8]) -> Result<(), ArmError> {
+    tracing::info!(
+        "CC23xx/CC27xx: provisioning {} bytes of HSM firmware",
+        image.len()
+    );
+    let header = [cmd::HSM_FW_PROVISION, (image.len() / 4) as u32];
+    send_words(interface, &header, Duration::from_millis(500))?;
+    poll_cmd_working(interface, Duration::from_secs(10))?;
+    send_more_words(
+        interface,
+        &pack_words(image, 0xFF),
+        Duration::from_millis(500),
+    )?;
+    let response = read_response(interface, Duration::from_secs(30))?;
+    check_result(response, "HSM_FW_PROVISION")
+}
+
+/// Whether the HSM firmware runs, from HSM_GET_SYS_INFO.
+pub fn hsm_runs(interface: &mut dyn DapAccess) -> Result<bool, ArmError> {
+    send_words(
+        interface,
+        &[cmd::HSM_GET_SYS_INFO],
+        Duration::from_millis(200),
+    )?;
+    let response = read_response(interface, Duration::from_secs(5))?;
+    let mut info = Vec::new();
+    for _ in 0..response >> 24 {
+        info.push(read_response(interface, Duration::from_millis(100))?);
+    }
+    match SaciResult::from(((response >> 16) & 0xFF) as u8) {
+        SaciResult::Success => {
+            tracing::info!("CC23xx/CC27xx: HSM system information {info:08x?}");
+            Ok(true)
+        }
+        SaciResult::HsmBootFailed => Ok(false),
+        result => Err(ArmError::Other(format!(
+            "SACI HSM_GET_SYS_INFO failed: {result:?}"
+        ))),
     }
 }
 

@@ -21,6 +21,7 @@ default = []
 remote = [
     "probe-rs-rpc/remote",
     "dep:rustls",
+    "dep:rustls-platform-verifier",
     "dep:tokio-tungstenite",
     "dep:http",
     "dep:futures-util",
@@ -37,6 +38,7 @@ postcard-schema = { version = "0.2.0", features = ["use-std", "derive"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1.0", features = ["fs", "macros", "net", "sync", "time"] }
 sha2 = "0.11"
+regex = "1.10.4"
 docsplay = { workspace = true }
 thiserror = { workspace = true }
 tracing = "0.1"
@@ -45,13 +47,15 @@ tokio-util = { version = "0.7", optional = true }
 http = { version = "1.4", optional = true }
 rustls = { version = "0.23", default-features = false, features = [
     "std",
-    "ring",
+    "aws-lc-rs",
 ], optional = true }
+rustls-platform-verifier = { version = "0.7", optional = true }
 tokio-tungstenite = { version = "0.30", features = [
     "rustls-tls-webpki-roots",
 ], optional = true }
 
 [dev-dependencies]
+tempfile = "3.0"
 tokio = { version = "1.0", features = ["macros", "rt"] }
 
 [lints]

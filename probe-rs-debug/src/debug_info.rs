@@ -6,15 +6,13 @@ use super::{
 };
 use crate::{SourceLocation, VerifiedBreakpoint, stack_frame::StackFrameInfo, unit_info::RangeExt};
 use gimli::{DebugInfoOffset, RunTimeEndian};
-use object::read::{Object, ObjectSection};
+use object::read::{
+    Object, ObjectSection, ObjectSymbol, ObjectSymbolTable, SymbolMap, SymbolMapEntry,
+};
+use object::{SectionKind, SymbolKind, SymbolScope};
 use probe_rs::{Endian, MemoryInterface};
 use std::{
-    borrow,
-    cmp::Ordering,
-    num::NonZeroU64,
-    path::Path,
-    str::from_utf8,
-    sync::{Arc, Mutex},
+    borrow, cmp::Ordering, num::NonZeroU64, ops::Range, path::Path, str::from_utf8, sync::Arc,
 };
 use typed_path::{TypedPath, TypedPathBuf};
 
@@ -22,6 +20,7 @@ mod stack_frame;
 mod unwind;
 
 use unwind::FdeIndex;
+pub(crate) use unwind::call_return_offset;
 pub use unwind::{get_unwind_info, unwind_pc_without_debuginfo, unwind_program_counter_register};
 
 pub(crate) type GimliReader = gimli::EndianReader<RunTimeEndian, std::sync::Arc<[u8]>>;
@@ -41,11 +40,149 @@ pub struct DebugInfo {
     pub(crate) unit_infos: Vec<UnitInfo>,
     pub(crate) endianness: gimli::RunTimeEndian,
 
-    /// Cached symbol-table fallback for frames without DWARF.
-    ///
-    /// Wrapped in a [`Mutex`] because `addr2line::Loader` is `Send` but not
-    /// `Sync`, while [`DebugInfo`] must be both so an RPC server can share it.
-    pub(crate) addr2line: Option<Mutex<Box<addr2line::Loader>>>,
+    /// The ELF symbol table, the fallback for frames without DWARF.
+    symbols: SymbolMap<SymbolEntry>,
+    /// The ELF code sections. The exception handlers read assembly stubs from here, because a
+    /// coredump does not usually contain the program.
+    code: Vec<CodeSection>,
+
+    /// True for an ARM ELF file, where the symbol value of a Thumb function has bit 0 set.
+    thumb_symbols: bool,
+}
+
+/// An ELF symbol, which names a function for a frame without DWARF.
+#[derive(Debug, Clone)]
+struct SymbolEntry {
+    address: u64,
+    size: u64,
+    name: String,
+}
+
+impl SymbolMapEntry for SymbolEntry {
+    fn address(&self) -> u64 {
+        self.address
+    }
+
+    fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+/// A section of the ELF file that holds machine code.
+struct CodeSection {
+    address: u64,
+    data: Vec<u8>,
+}
+
+/// The code sections of `object`.
+fn code_sections(object: &object::File<'_>) -> Vec<CodeSection> {
+    object
+        .sections()
+        .filter(|section| section.kind() == SectionKind::Text)
+        .filter_map(|section| {
+            Some(CodeSection {
+                address: section.address(),
+                data: section.data().ok()?.to_vec(),
+            })
+        })
+        .collect()
+}
+
+/// The symbols of `object` that can name a function.
+///
+/// This picks symbols like [`Object::symbol_map`] does, but leaves out assembler labels
+/// (`.Lpcrel_hi2`, `.HandleException`) and ELF mapping symbols (`$x`, `$d`). Such a symbol must
+/// not hide a function at the same address, nor cut the size of an unsized function before it.
+fn symbol_map(object: &object::File<'_>) -> SymbolMap<SymbolEntry> {
+    let mut candidates: Vec<Candidate<'_>> = object
+        .symbol_table()
+        .or_else(|| object.dynamic_symbol_table())
+        .map(|table| {
+            table
+                .symbols()
+                .filter_map(|symbol| candidate(&symbol))
+                .collect()
+        })
+        .unwrap_or_default();
+    // The end of a section bounds the size of an unsized symbol in it.
+    candidates.extend(object.sections().map(|section| Candidate {
+        address: section.address().saturating_add(section.size()),
+        priority: u32::MAX,
+        later_first: 0,
+        size: 0,
+        name: "",
+    }));
+    candidates.sort_unstable();
+    candidates.dedup_by_key(|candidate| candidate.address);
+
+    SymbolMap::new(sized_symbols(candidates))
+}
+
+/// A symbol that may name a function, or the end of a section. The fields are in sort order.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Candidate<'data> {
+    address: u64,
+    /// Lower is better: a known kind, then a known size, then a wider visibility.
+    priority: u32,
+    /// Lower for a later entry in the table, because an earlier one is likely less specific.
+    later_first: usize,
+    size: u64,
+    /// Empty for the end of a section.
+    name: &'data str,
+}
+
+/// `symbol` as a [`Candidate`], unless it cannot name a function.
+fn candidate<'data>(symbol: &impl ObjectSymbol<'data>) -> Option<Candidate<'data>> {
+    let name = symbol.name().ok().filter(|name| !marks_a_place(name))?;
+    if !symbol.is_definition() {
+        return None;
+    }
+    let kind = match symbol.kind() {
+        SymbolKind::Text | SymbolKind::Data => 0,
+        SymbolKind::Unknown => 1,
+        _ => return None,
+    };
+    let scope = match symbol.scope() {
+        SymbolScope::Dynamic => 0,
+        SymbolScope::Linkage => 1,
+        SymbolScope::Compilation => 2,
+        SymbolScope::Unknown => 3,
+    };
+    Some(Candidate {
+        address: symbol.address(),
+        priority: (kind * 2 + u32::from(symbol.size() == 0)) * 4 + scope,
+        later_first: usize::MAX - symbol.index().0,
+        size: symbol.size(),
+        name,
+    })
+}
+
+/// Whether `name` is not a name, or only marks a place in the code: an assembler label or an ELF
+/// mapping symbol.
+fn marks_a_place(name: &str) -> bool {
+    name.is_empty() || name.starts_with(['.', '$'])
+}
+
+/// The symbols among `candidates`, sorted by address. An unsized symbol ends where the next
+/// candidate starts.
+fn sized_symbols(candidates: Vec<Candidate<'_>>) -> Vec<SymbolEntry> {
+    let mut symbols = Vec::with_capacity(candidates.len());
+    let mut next_address = u64::MAX;
+    for candidate in candidates.into_iter().rev() {
+        if !candidate.name.is_empty() {
+            symbols.push(SymbolEntry {
+                address: candidate.address,
+                size: if candidate.size == 0 {
+                    next_address.saturating_sub(candidate.address)
+                } else {
+                    candidate.size
+                },
+                name: candidate.name.to_string(),
+            });
+        }
+        next_address = candidate.address;
+    }
+    symbols
 }
 
 impl DebugInfo {
@@ -54,10 +191,9 @@ impl DebugInfo {
         let data = std::fs::read(path.as_ref())?;
 
         let mut this = DebugInfo::from_raw(&data)?;
-        this.addr2line = addr2line::Loader::new(path)
-            .ok()
-            .map(Box::new)
-            .map(Mutex::new);
+        let object = object::File::parse(&*data)?;
+        this.symbols = symbol_map(&object);
+        this.code = code_sections(&object);
         Ok(this)
     }
 
@@ -114,7 +250,9 @@ impl DebugInfo {
             frame_section,
             unit_infos,
             endianness,
-            addr2line: None,
+            symbols: SymbolMap::new(Vec::new()),
+            code: Vec::new(),
+            thumb_symbols: object.architecture() == object::Architecture::Arm,
         })
     }
 
@@ -155,7 +293,9 @@ impl DebugInfo {
                 fde_index: FdeIndex::default(),
                 unit_infos: Vec::new(),
                 endianness,
-                addr2line: None,
+                symbols: SymbolMap::new(Vec::new()),
+                code: Vec::new(),
+                thumb_symbols: false,
             })
         };
 
@@ -369,9 +509,32 @@ impl DebugInfo {
 
     /// The name of the symbol that covers `address`, if a symbol table is available.
     pub(crate) fn find_symbol(&self, address: u64) -> Option<String> {
-        // `Loader` is not `Sync`; serialize lookups against the shared cache.
-        let addr2line = self.addr2line.as_ref()?.lock().ok()?;
-        addr2line.find_symbol(address).map(str::to_string)
+        // A Thumb function covers `value..value + size`, with bit 0 set in `value`. Setting bit 0
+        // of `address` keeps it in the same instruction, also for an ARM-state function.
+        let address = if self.thumb_symbols {
+            address | 1
+        } else {
+            address
+        };
+        self.symbols
+            .containing(address)
+            .map(|symbol| symbol.name.clone())
+    }
+
+    /// The start address of the symbol that covers `address`, if a symbol table is available.
+    pub(crate) fn symbol_start(&self, address: u64) -> Option<u64> {
+        self.symbols
+            .containing(address)
+            .map(|symbol| symbol.address)
+    }
+
+    /// The program bytes at `range`, if a code section of the ELF file holds all of them.
+    pub(crate) fn code(&self, range: Range<u64>) -> Option<&[u8]> {
+        self.code.iter().find_map(|section| {
+            let start = usize::try_from(range.start.checked_sub(section.address)?).ok()?;
+            let end = usize::try_from(range.end.checked_sub(section.address)?).ok()?;
+            section.data.get(start..end)
+        })
     }
 
     /// Find the program counter where a breakpoint should be set,
@@ -590,6 +753,7 @@ pub(crate) fn path_matches(full_path: TypedPath, partial_path: TypedPath) -> boo
 mod test {
     use crate::{
         DebugError, DebugInfo, DebugRegister, DebugRegisters, ObjectRef, StackFrame, VariableCache,
+        debug_step::{STEP_STACK_FRAMES, test::stepping_report},
         exception_handling::{
             ExceptionInfo, ExceptionInterface, armv6m::ArmV6MExceptionHandler,
             armv7m::ArmV7MExceptionHandler, exception_handler_for_core,
@@ -622,6 +786,61 @@ mod test {
         DebugInfo::from_file(&path).unwrap_or_else(|err: crate::DebugError| {
             panic!("Failed to open file {}: {:?}", path.display(), err)
         })
+    }
+
+    #[test]
+    fn find_symbol_returns_the_thumb_function_that_starts_at_the_address() {
+        let debug_info = load_test_elf_as_debug_info(
+            "debug-unwind-tests/rp2040_nightly-2024-04-23/firmware.elf",
+        );
+
+        // `SysTick` starts where `semihosting_exit_extended` ends.
+        assert_eq!(
+            debug_info.find_symbol(0x1000_2e96).as_deref(),
+            Some("semihosting_exit_extended")
+        );
+        assert_eq!(
+            debug_info.find_symbol(0x1000_2e98).as_deref(),
+            Some("SysTick")
+        );
+    }
+
+    #[test]
+    fn find_symbol_skips_assembler_labels() {
+        let debug_info =
+            load_test_elf_as_debug_info("debug-unwind-tests/esp32c6_1.98.0/firmware.elf");
+
+        // The return address into the startup code, past `.L0 ` and several `.Lpcrel_hi` labels
+        // that follow `_abs_start`. `.L0 ` shares its address.
+        assert_eq!(
+            debug_info.find_symbol(0x4201_00f8).as_deref(),
+            Some("_abs_start")
+        );
+    }
+
+    #[test]
+    fn find_symbol_names_the_exception_stub_past_its_labels() {
+        let debug_info =
+            load_test_elf_as_debug_info("debug-unwind-tests/esp32s3_1.98.0/firmware.elf");
+
+        // Past `.HandleException`, where the stub calls the Rust handler.
+        assert_eq!(
+            debug_info.find_symbol(0x4037_ae70).as_deref(),
+            Some("__naked_user_exception")
+        );
+    }
+
+    #[test]
+    fn find_symbol_prefers_the_last_of_equal_aliases() {
+        let debug_info =
+            load_test_elf_as_debug_info("debug-unwind-tests/esp32s3_1.98.0/firmware.elf");
+
+        // `__naked_kernel_exception`, `__default_naked_exception` and `__naked_user_exception`
+        // are all at this address, in this order.
+        assert_eq!(
+            debug_info.find_symbol(0x4037_ae04).as_deref(),
+            Some("__naked_user_exception")
+        );
     }
 
     #[test]
@@ -1303,7 +1522,7 @@ mod test {
         let mut adapter = CoreDump::load_raw(coredump).unwrap();
         let debug_info = DebugInfo::from_file(elf).unwrap();
 
-        let initial_registers = DebugRegisters::from_coredump(&adapter);
+        let initial_registers = DebugRegisters::from_core(&mut adapter);
         let exception_handler = exception_handler_for_core(adapter.core_type());
         let instruction_set = adapter.instruction_set();
 
@@ -1329,37 +1548,145 @@ mod test {
     /// A pointer graph can be cyclic, so the walk stops at a fixed depth.
     const MAX_VARIABLE_DEPTH: usize = 14;
 
-    #[test_case("RP2040_full_unwind"; "full_unwind Armv6-m using RP2040")]
-    #[test_case("RP2040_svcall"; "svcall Armv6-m using RP2040")]
-    #[test_case("RP2040_systick"; "systick Armv6-m using RP2040")]
-    #[test_case("nRF52833_xxAA_full_unwind"; "full_unwind Armv7-m using nRF52833_xxAA")]
-    #[test_case("nRF52833_xxAA_svcall"; "svcall Armv7-m using nRF52833_xxAA")]
-    #[test_case("nRF52833_xxAA_systick"; "systick Armv7-m using nRF52833_xxAA")]
-    #[test_case("nRF52833_xxAA_hardfault_from_usagefault"; "hardfault_from_usagefault Armv7-m using nRF52833_xxAA")]
-    #[test_case("nRF52833_xxAA_hardfault_from_busfault"; "hardfault_from_busfault Armv7-m using nRF52833_xxAA")]
-    #[test_case("nRF52833_xxAA_hardfault_in_systick"; "hardfault_in_systick Armv7-m using nRF52833_xxAA")]
-    #[test_case("stm32u585_nested_exceptions"; "nested exceptions Armv8-m using STM32U585")]
-    #[test_case("stm32u585_hardfault_fp"; "hardfault frame pointer Armv8-m using STM32U585")]
-    #[test_case("stm32u585_exception_no_debuginfo"; "exception handler without unwind info Armv8-m using STM32U585")]
-    #[test_case("stm32u585_psp_exception"; "exception through a PSP->MSP transition Armv8-m using STM32U585")]
-    #[test_case("stm32h743_psp_exception"; "exception taken from a PSP thread Armv7-m using STM32H743")]
     #[test_case("atsamd51p19a"; "Armv7-em from C source code")]
-    #[test_case("esp32c3_full_unwind"; "full_unwind RISC-V32E using esp32c3")]
-    #[test_case("esp32s3_esp_hal_panic"; "Xtensa unwinding on an esp32s3 in a panic handler")]
     #[test_case("esp32c6_coredump_elf"; "Unwind using a RISC-V coredump in ELF format")]
     #[test_case("esp32s3_coredump_elf"; "Unwind using an Xtensa coredump in ELF format")]
-    #[test_case("async_esp32s3"; "Unwind an async embassy task on an ESP32-S3")]
-    #[test_case("async_esp32c6"; "Unwind an async embassy task on an ESP32-C6")]
     fn full_unwind(test_name: &str) {
-        let debug_info =
-            load_test_elf_as_debug_info(format!("debug-unwind-tests/{test_name}.elf").as_str());
+        unwind_snapshot(
+            load_test_elf_as_debug_info(&format!("debug-unwind-tests/{test_name}.elf")),
+            &coredump_path(format!("debug-unwind-tests/{test_name}")),
+            test_name,
+        );
+    }
 
-        let coredump_path = coredump_path(format!("debug-unwind-tests/{test_name}"));
-        let mut adapter = CoreDump::load(&coredump_path).unwrap();
+    /// The DWARF call frame information that a test uses.
+    enum CallFrameInfo {
+        Keep,
+        /// Forces the unwinder down the "no unwind info" path for every frame.
+        Remove,
+    }
 
-        let snapshot_name = test_name.to_string();
+    /// A case of a test firmware: `debug-unwind-tests/<firmware>/firmware.elf` with the coredump
+    /// `<case>.coredump` next to it.
+    #[test_case("rp2040_nightly-2024-04-23", "full_unwind", CallFrameInfo::Keep; "full_unwind Armv6-m using RP2040")]
+    #[test_case("rp2040_nightly-2024-04-23", "systick", CallFrameInfo::Keep; "systick Armv6-m using RP2040")]
+    #[test_case("rp2040_nightly-2024-04-23", "svcall", CallFrameInfo::Keep; "svcall Armv6-m using RP2040")]
+    #[test_case("rp2040_nightly-2024-04-23", "hardfault_from_usagefault", CallFrameInfo::Keep; "hardfault_from_usagefault Armv6-m using RP2040")]
+    #[test_case("rp2040_nightly-2024-04-23", "hardfault_from_busfault", CallFrameInfo::Keep; "hardfault_from_busfault Armv6-m using RP2040")]
+    #[test_case("rp2040_nightly-2024-04-23", "hardfault_in_systick", CallFrameInfo::Keep; "hardfault_in_systick Armv6-m using RP2040")]
+    #[test_case("rp2040_nightly-2024-04-23", "semihosting_exit", CallFrameInfo::Keep; "semihosting_exit Armv6-m using RP2040")]
+    #[test_case("rp2040_nightly-2024-04-23", "semihosting_exit_extended", CallFrameInfo::Keep; "semihosting_exit_extended Armv6-m using RP2040")]
+    #[test_case("nrf52833_nightly-2024-04-23", "full_unwind", CallFrameInfo::Keep; "full_unwind Armv7-m using nRF52833")]
+    #[test_case("nrf52833_nightly-2024-04-23", "systick", CallFrameInfo::Keep; "systick Armv7-m using nRF52833")]
+    #[test_case("nrf52833_nightly-2024-04-23", "svcall", CallFrameInfo::Keep; "svcall Armv7-m using nRF52833")]
+    #[test_case("nrf52833_nightly-2024-04-23", "hardfault_from_usagefault", CallFrameInfo::Keep; "hardfault_from_usagefault Armv7-m using nRF52833")]
+    #[test_case("nrf52833_nightly-2024-04-23", "hardfault_from_busfault", CallFrameInfo::Keep; "hardfault_from_busfault Armv7-m using nRF52833")]
+    #[test_case("nrf52833_nightly-2024-04-23", "hardfault_in_systick", CallFrameInfo::Keep; "hardfault_in_systick Armv7-m using nRF52833")]
+    #[test_case("nrf52833_nightly-2024-04-23", "semihosting_exit", CallFrameInfo::Keep; "semihosting_exit Armv7-m using nRF52833")]
+    #[test_case("nrf52833_nightly-2024-04-23", "semihosting_exit_extended", CallFrameInfo::Keep; "semihosting_exit_extended Armv7-m using nRF52833")]
+    #[test_case("stm32u545_1.96.0", "nested_exceptions", CallFrameInfo::Keep; "nested exceptions Armv8-m using STM32U545")]
+    #[test_case("stm32u545_1.96.0", "hardfault_fp", CallFrameInfo::Keep; "hardfault frame pointer Armv8-m using STM32U545")]
+    #[test_case("stm32u545_1.96.0", "exception_no_debuginfo", CallFrameInfo::Remove; "exception handler without unwind info Armv8-m using STM32U545")]
+    #[test_case("stm32u545_1.96.0", "psp_exception", CallFrameInfo::Keep; "exception through a PSP->MSP transition Armv8-m using STM32U545")]
+    #[test_case("stm32u545_1.96.0", "semihosting_exit", CallFrameInfo::Keep; "semihosting_exit Armv8-m using STM32U545")]
+    #[test_case("stm32u545_1.96.0", "semihosting_exit_extended", CallFrameInfo::Keep; "semihosting_exit_extended Armv8-m using STM32U545")]
+    #[test_case("stm32l432_1.96.0", "psp_exception", CallFrameInfo::Keep; "exception through a PSP->MSP transition Armv7-em using STM32L432")]
+    #[test_case("stm32l432_1.96.0", "realigned_frame", CallFrameInfo::Keep; "exception frame realigned to 8 bytes Armv7-em using STM32L432")]
+    #[test_case("esp32c3_1.98.0", "full_unwind", CallFrameInfo::Keep; "full_unwind RISC-V using ESP32-C3 and rustc 1.98.0")]
+    #[test_case("esp32c3_1.98.0", "panic_in_call_chain", CallFrameInfo::Keep; "panic_in_call_chain RISC-V using ESP32-C3 and rustc 1.98.0")]
+    #[test_case("esp32c3_1.98.0", "exception_in_call_chain", CallFrameInfo::Keep; "exception_in_call_chain RISC-V using ESP32-C3 and rustc 1.98.0")]
+    #[test_case("esp32c3_1.98.0", "interrupt_in_call_chain", CallFrameInfo::Keep; "interrupt_in_call_chain RISC-V using ESP32-C3 and rustc 1.98.0")]
+    #[test_case("esp32c3_1.98.0", "async_task", CallFrameInfo::Keep; "async_task RISC-V using ESP32-C3 and rustc 1.98.0")]
+    #[test_case("esp32c3_1.98.0", "semihosting_exit", CallFrameInfo::Keep; "semihosting_exit RISC-V using ESP32-C3 and rustc 1.98.0")]
+    #[test_case("esp32c3_1.98.0", "semihosting_exit_extended", CallFrameInfo::Keep; "semihosting_exit_extended RISC-V using ESP32-C3 and rustc 1.98.0")]
+    #[test_case("esp32c3_1.86.0", "full_unwind", CallFrameInfo::Keep; "full_unwind RISC-V using ESP32-C3 and rustc 1.86.0")]
+    #[test_case("esp32c3_1.86.0", "panic_in_call_chain", CallFrameInfo::Keep; "panic_in_call_chain RISC-V using ESP32-C3 and rustc 1.86.0")]
+    #[test_case("esp32c3_1.86.0", "exception_in_call_chain", CallFrameInfo::Keep; "exception_in_call_chain RISC-V using ESP32-C3 and rustc 1.86.0")]
+    #[test_case("esp32c3_1.86.0", "interrupt_in_call_chain", CallFrameInfo::Keep; "interrupt_in_call_chain RISC-V using ESP32-C3 and rustc 1.86.0")]
+    #[test_case("esp32c3_1.86.0", "async_task", CallFrameInfo::Keep; "async_task RISC-V using ESP32-C3 and rustc 1.86.0")]
+    #[test_case("esp32c3_1.86.0", "semihosting_exit", CallFrameInfo::Keep; "semihosting_exit RISC-V using ESP32-C3 and rustc 1.86.0")]
+    #[test_case("esp32c3_1.86.0", "semihosting_exit_extended", CallFrameInfo::Keep; "semihosting_exit_extended RISC-V using ESP32-C3 and rustc 1.86.0")]
+    #[test_case("esp32c6_1.98.0", "full_unwind", CallFrameInfo::Keep; "full_unwind RISC-V using ESP32-C6 and rustc 1.98.0")]
+    #[test_case("esp32c6_1.98.0", "panic_in_call_chain", CallFrameInfo::Keep; "panic_in_call_chain RISC-V using ESP32-C6 and rustc 1.98.0")]
+    #[test_case("esp32c6_1.98.0", "exception_in_call_chain", CallFrameInfo::Keep; "exception_in_call_chain RISC-V using ESP32-C6 and rustc 1.98.0")]
+    #[test_case("esp32c6_1.98.0", "interrupt_in_call_chain", CallFrameInfo::Keep; "interrupt_in_call_chain RISC-V using ESP32-C6 and rustc 1.98.0")]
+    #[test_case("esp32c6_1.98.0", "async_task", CallFrameInfo::Keep; "async_task RISC-V using ESP32-C6 and rustc 1.98.0")]
+    #[test_case("esp32c6_1.98.0", "semihosting_exit", CallFrameInfo::Keep; "semihosting_exit RISC-V using ESP32-C6 and rustc 1.98.0")]
+    #[test_case("esp32c6_1.98.0", "semihosting_exit_extended", CallFrameInfo::Keep; "semihosting_exit_extended RISC-V using ESP32-C6 and rustc 1.98.0")]
+    #[test_case("esp32c6_1.86.0", "full_unwind", CallFrameInfo::Keep; "full_unwind RISC-V using ESP32-C6 and rustc 1.86.0")]
+    #[test_case("esp32c6_1.86.0", "panic_in_call_chain", CallFrameInfo::Keep; "panic_in_call_chain RISC-V using ESP32-C6 and rustc 1.86.0")]
+    #[test_case("esp32c6_1.86.0", "exception_in_call_chain", CallFrameInfo::Keep; "exception_in_call_chain RISC-V using ESP32-C6 and rustc 1.86.0")]
+    #[test_case("esp32c6_1.86.0", "interrupt_in_call_chain", CallFrameInfo::Keep; "interrupt_in_call_chain RISC-V using ESP32-C6 and rustc 1.86.0")]
+    #[test_case("esp32c6_1.86.0", "async_task", CallFrameInfo::Keep; "async_task RISC-V using ESP32-C6 and rustc 1.86.0")]
+    #[test_case("esp32c6_1.86.0", "semihosting_exit", CallFrameInfo::Keep; "semihosting_exit RISC-V using ESP32-C6 and rustc 1.86.0")]
+    #[test_case("esp32c6_1.86.0", "semihosting_exit_extended", CallFrameInfo::Keep; "semihosting_exit_extended RISC-V using ESP32-C6 and rustc 1.86.0")]
+    #[test_case("esp32s3_1.98.0", "full_unwind", CallFrameInfo::Keep; "full_unwind Xtensa using ESP32-S3 and rustc 1.98.0")]
+    #[test_case("esp32s3_1.98.0", "panic_in_call_chain", CallFrameInfo::Keep; "panic_in_call_chain Xtensa using ESP32-S3 and rustc 1.98.0")]
+    #[test_case("esp32s3_1.98.0", "exception_in_call_chain", CallFrameInfo::Keep; "exception_in_call_chain Xtensa using ESP32-S3 and rustc 1.98.0")]
+    #[test_case("esp32s3_1.98.0", "interrupt_in_call_chain", CallFrameInfo::Keep; "interrupt_in_call_chain Xtensa using ESP32-S3 and rustc 1.98.0")]
+    #[test_case("esp32s3_1.98.0", "async_task", CallFrameInfo::Keep; "async_task Xtensa using ESP32-S3 and rustc 1.98.0")]
+    #[test_case("esp32s3_1.98.0", "semihosting_exit", CallFrameInfo::Keep; "semihosting_exit Xtensa using ESP32-S3 and rustc 1.98.0")]
+    #[test_case("esp32s3_1.98.0", "semihosting_exit_extended", CallFrameInfo::Keep; "semihosting_exit_extended Xtensa using ESP32-S3 and rustc 1.98.0")]
+    #[test_case("esp32s3_1.98.0", "window_spill", CallFrameInfo::Keep; "window_spill Xtensa using ESP32-S3 and rustc 1.98.0")]
+    #[test_case("esp32s3_1.86.0", "full_unwind", CallFrameInfo::Keep; "full_unwind Xtensa using ESP32-S3 and rustc 1.86.0")]
+    #[test_case("esp32s3_1.86.0", "panic_in_call_chain", CallFrameInfo::Keep; "panic_in_call_chain Xtensa using ESP32-S3 and rustc 1.86.0")]
+    #[test_case("esp32s3_1.86.0", "exception_in_call_chain", CallFrameInfo::Keep; "exception_in_call_chain Xtensa using ESP32-S3 and rustc 1.86.0")]
+    #[test_case("esp32s3_1.86.0", "interrupt_in_call_chain", CallFrameInfo::Keep; "interrupt_in_call_chain Xtensa using ESP32-S3 and rustc 1.86.0")]
+    #[test_case("esp32s3_1.86.0", "async_task", CallFrameInfo::Keep; "async_task Xtensa using ESP32-S3 and rustc 1.86.0")]
+    #[test_case("esp32s3_1.86.0", "semihosting_exit", CallFrameInfo::Keep; "semihosting_exit Xtensa using ESP32-S3 and rustc 1.86.0")]
+    #[test_case("esp32s3_1.86.0", "semihosting_exit_extended", CallFrameInfo::Keep; "semihosting_exit_extended Xtensa using ESP32-S3 and rustc 1.86.0")]
+    #[test_case("esp32s3_1.86.0", "window_spill", CallFrameInfo::Keep; "window_spill Xtensa using ESP32-S3 and rustc 1.86.0")]
+    #[test_case("esp32s31_1.100.0", "interrupt_with_fpu", CallFrameInfo::Keep; "interrupt_with_fpu RISC-V using ESP32-S31 and rustc 1.100.0")]
+    #[test_case("esp32s31_1.100.0", "ipc_request", CallFrameInfo::Keep; "ipc_request RISC-V using ESP32-S31 and rustc 1.100.0")]
+    #[test_case("esp32s31_1.100.0", "switch_entry_from_task", CallFrameInfo::Keep; "switch_entry_from_task RISC-V using ESP32-S31 and rustc 1.100.0")]
+    #[test_case("esp32s31_1.100.0", "switch_entry_from_idle_hook", CallFrameInfo::Keep; "switch_entry_from_idle_hook RISC-V using ESP32-S31 and rustc 1.100.0")]
+    #[test_case("esp32s31_1.100.0", "switch_saving_task", CallFrameInfo::Keep; "switch_saving_task RISC-V using ESP32-S31 and rustc 1.100.0")]
+    #[test_case("esp32s31_1.100.0", "switch_saving_idle_hook", CallFrameInfo::Keep; "switch_saving_idle_hook RISC-V using ESP32-S31 and rustc 1.100.0")]
+    #[test_case("esp32s31_1.100.0", "switch_scheduler_from_task", CallFrameInfo::Keep; "switch_scheduler_from_task RISC-V using ESP32-S31 and rustc 1.100.0")]
+    #[test_case("esp32s31_1.100.0", "switch_scheduler_from_idle_hook", CallFrameInfo::Keep; "switch_scheduler_from_idle_hook RISC-V using ESP32-S31 and rustc 1.100.0")]
+    #[test_case("esp32s31_1.100.0", "switch_resume_idle_hook", CallFrameInfo::Keep; "switch_resume_idle_hook RISC-V using ESP32-S31 and rustc 1.100.0")]
+    #[test_case("esp32s31_1.100.0", "switch_resume_task", CallFrameInfo::Keep; "switch_resume_task RISC-V using ESP32-S31 and rustc 1.100.0")]
+    #[test_case("esp32s31_1.100.0", "switch_restoring_task", CallFrameInfo::Keep; "switch_restoring_task RISC-V using ESP32-S31 and rustc 1.100.0")]
+    #[test_case("esp32s31_1.100.0", "switch_mret_to_idle_hook", CallFrameInfo::Keep; "switch_mret_to_idle_hook RISC-V using ESP32-S31 and rustc 1.100.0")]
+    #[test_case("esp32s31_1.100.0", "switch_mret_to_task", CallFrameInfo::Keep; "switch_mret_to_task RISC-V using ESP32-S31 and rustc 1.100.0")]
+    #[test_case("stm32f303_gcc-13.3.1", "full_unwind", CallFrameInfo::Keep; "full_unwind Armv7-em from C++ source code using STM32F303")]
+    fn firmware_unwind(firmware: &str, case: &str, call_frame_info: CallFrameInfo) {
+        let elf_file = format!("debug-unwind-tests/{firmware}/firmware.elf");
+        let debug_info = match call_frame_info {
+            CallFrameInfo::Keep => load_test_elf_as_debug_info(&elf_file),
+            CallFrameInfo::Remove => {
+                DebugInfo::from_raw(&elf_without_debug_frame(&elf_file)).unwrap()
+            }
+        };
+        unwind_snapshot(
+            debug_info,
+            &get_path_for_test_files(&format!("debug-unwind-tests/{firmware}/{case}.coredump")),
+            &format!("{firmware}_{case}"),
+        );
+    }
 
-        let initial_registers = DebugRegisters::from_coredump(&adapter);
+    /// The data of `elf_file` with the `.debug_frame` section renamed, so that [`DebugInfo`] finds
+    /// no call frame information.
+    fn elf_without_debug_frame(elf_file: &str) -> Vec<u8> {
+        let mut data = std::fs::read(get_path_for_test_files(elf_file)).unwrap();
+        let name = b".debug_frame\0";
+        let mut matches = data
+            .windows(name.len())
+            .enumerate()
+            .filter(|(_, window)| *window == name)
+            .map(|(position, _)| position);
+        let position = matches.next().expect("no .debug_frame section name");
+        assert!(matches.next().is_none(), "more than one .debug_frame name");
+        data[position + 1] = b'x';
+        data
+    }
+
+    /// Unwinds the coredump at `coredump_path` with `debug_info`, and compares the stack frames with
+    /// the snapshot `snapshot_name`.
+    fn unwind_snapshot(debug_info: DebugInfo, coredump_path: &Path, snapshot_name: &str) {
+        let mut adapter = CoreDump::load(coredump_path).unwrap();
+
+        let initial_registers = DebugRegisters::from_core(&mut adapter);
         let exception_handler = exception_handler_for_core(adapter.core_type());
         let instruction_set = adapter.instruction_set();
 
@@ -1372,6 +1699,26 @@ mod test {
                 1000,
             )
             .unwrap();
+
+        let step_registers = DebugRegisters::from_core(&mut adapter);
+        let step_frames = debug_info
+            .unwind(
+                &mut adapter,
+                step_registers,
+                exception_handler.as_ref(),
+                Some(instruction_set),
+                STEP_STACK_FRAMES,
+            )
+            .unwrap();
+        let report = stepping_report(
+            &debug_info,
+            &step_frames,
+            &stack_frames,
+            Some(instruction_set),
+        );
+        insta::with_settings!({ snapshot_path => "snapshots/stepping" }, {
+            insta::assert_snapshot!(snapshot_name, report);
+        });
 
         // Expand and validate the static and local variables for each stack frame.
         for i in 0..stack_frames.len() {
@@ -1411,6 +1758,69 @@ mod test {
         // Using YAML output because it is easier to read than the default snapshot output,
         // and also because they provide better diffs.
         insta::assert_yaml_snapshot!(snapshot_name, stack_frames);
+    }
+
+    #[test]
+    fn a_cyclic_pointer_in_a_wrapper_type_has_a_value() {
+        // The executor's run queue head, null in the capture, becomes an `AtomicPtr` to the task.
+        // The task's `executor` field points back at the executor.
+        const RUN_QUEUE_HEAD: u64 = 0x4086_D9B8;
+        const TASK_HEADER: u32 = 0x4080_10A8;
+
+        let debug_info =
+            load_test_elf_as_debug_info("debug-unwind-tests/esp32c6_1.86.0/firmware.elf");
+        let mut adapter = CoreDump::load(&get_path_for_test_files(
+            "debug-unwind-tests/esp32c6_1.86.0/async_task.coredump",
+        ))
+        .unwrap();
+        let (range, data) = adapter
+            .data
+            .iter_mut()
+            .find(|(range, _)| range.contains(&RUN_QUEUE_HEAD))
+            .unwrap();
+        let offset = (RUN_QUEUE_HEAD - range.start) as usize;
+        data[offset..offset + 4].copy_from_slice(&TASK_HEADER.to_le_bytes());
+
+        let initial_registers = DebugRegisters::from_core(&mut adapter);
+        let exception_handler = exception_handler_for_core(adapter.core_type());
+        let instruction_set = adapter.instruction_set();
+        let mut stack_frames = debug_info
+            .unwind(
+                &mut adapter,
+                initial_registers,
+                exception_handler.as_ref(),
+                Some(instruction_set),
+                1000,
+            )
+            .unwrap();
+
+        let pointer = format!("*mut TaskHeader @ {TASK_HEADER:#010X}");
+        let mut saw_head = false;
+        for frame in &mut stack_frames {
+            let Some(local_variables) = &mut frame.local_variables else {
+                continue;
+            };
+            local_variables.recurse_deferred_variables(
+                &debug_info,
+                &mut adapter,
+                MAX_VARIABLE_DEPTH,
+                &StackFrameInfo {
+                    registers: &frame.registers,
+                    frame_base: frame.frame_base,
+                    canonical_frame_address: frame.canonical_frame_address,
+                    caller: None,
+                },
+            );
+            let root = local_variables.root_variable().variable_key;
+            saw_head |= has_value(local_variables, root, &pointer);
+        }
+        assert!(saw_head);
+    }
+
+    fn has_value(cache: &VariableCache, key: ObjectRef, value: &str) -> bool {
+        cache.get_children(key).any(|child| {
+            child.to_string(cache) == value || has_value(cache, child.variable_key, value)
+        })
     }
 
     /// Expand every variable below `key` except a device register, and report how many device
@@ -1461,11 +1871,14 @@ mod test {
 
     #[test]
     fn a_device_register_does_not_expand_without_a_request() {
-        let debug_info = load_test_elf_as_debug_info("debug-unwind-tests/async_esp32s3.elf");
-        let coredump_path = coredump_path("debug-unwind-tests/async_esp32s3".to_string());
+        let debug_info =
+            load_test_elf_as_debug_info("debug-unwind-tests/esp32s3_1.98.0/firmware.elf");
+        let coredump_path = get_path_for_test_files(
+            "debug-unwind-tests/esp32s3_1.98.0/interrupt_in_call_chain.coredump",
+        );
         let mut adapter = CoreDump::load(&coredump_path).unwrap();
 
-        let initial_registers = DebugRegisters::from_coredump(&adapter);
+        let initial_registers = DebugRegisters::from_core(&mut adapter);
         let exception_handler = exception_handler_for_core(adapter.core_type());
         let instruction_set = adapter.instruction_set();
 
@@ -1504,22 +1917,22 @@ mod test {
         assert!(registers > 0, "the test found no device register to check");
     }
 
-    #[test_case("RP2040_full_unwind"; "Armv6-m using RP2040")]
-    #[test_case("nRF52833_xxAA_full_unwind"; "Armv7-m using nRF52833_xxAA")]
-    #[test_case("atsamd51p19a"; "Armv7-em from C source code")]
-    // TODO:  #[test_case("esp32c3"; "RISC-V32E using esp32c3")]
-    fn static_variables(chip_name: &str) {
-        // TODO: Add RISC-V tests.
+    #[test_case("rp2040_nightly-2024-04-23/firmware.elf", "rp2040_nightly-2024-04-23/full_unwind.coredump", "rp2040_nightly-2024-04-23_full_unwind"; "Armv6-m using RP2040")]
+    #[test_case("nrf52833_nightly-2024-04-23/firmware.elf", "nrf52833_nightly-2024-04-23/full_unwind.coredump", "nrf52833_nightly-2024-04-23_full_unwind"; "Armv7-m using nRF52833")]
+    #[test_case("atsamd51p19a.elf", "atsamd51p19a.coredump", "atsamd51p19a"; "Armv7-em from C source code")]
+    #[test_case("esp32c3_1.98.0/firmware.elf", "esp32c3_1.98.0/full_unwind.coredump", "esp32c3_1.98.0_full_unwind"; "RISC-V using ESP32-C3")]
+    #[test_case("esp32c6_1.98.0/firmware.elf", "esp32c6_1.98.0/full_unwind.coredump", "esp32c6_1.98.0_full_unwind"; "RISC-V using ESP32-C6")]
+    #[test_case("esp32s3_1.98.0/firmware.elf", "esp32s3_1.98.0/full_unwind.coredump", "esp32s3_1.98.0_full_unwind"; "Xtensa using ESP32-S3")]
+    #[test_case("stm32f303_gcc-13.3.1/firmware.elf", "stm32f303_gcc-13.3.1/full_unwind.coredump", "stm32f303_gcc-13.3.1_full_unwind"; "Armv7-em from C++ source code using STM32F303")]
+    fn static_variables(elf_file: &str, coredump_file: &str, name: &str) {
+        let debug_info = load_test_elf_as_debug_info(&format!("debug-unwind-tests/{elf_file}"));
 
-        let debug_info =
-            load_test_elf_as_debug_info(format!("debug-unwind-tests/{chip_name}.elf").as_str());
-
-        let coredump_path = coredump_path(format!("debug-unwind-tests/{chip_name}"));
+        let coredump_path = get_path_for_test_files(&format!("debug-unwind-tests/{coredump_file}"));
         let mut adapter = CoreDump::load(&coredump_path).unwrap();
 
-        let initial_registers = DebugRegisters::from_coredump(&adapter);
+        let initial_registers = DebugRegisters::from_core(&mut adapter);
 
-        let snapshot_name = format!("{chip_name}_static_variables");
+        let snapshot_name = format!("{name}_static_variables");
 
         let mut static_variables = debug_info.create_static_scope_cache();
 

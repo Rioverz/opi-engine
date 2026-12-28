@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
 use probe_rs_target::ChipFamily;
-use yaml_edit::{Mapping, Sequence, YamlFile, YamlNode};
+use yaml_edit::{Mapping, MappingEntry, Scalar, Sequence, YamlFile, YamlNode};
 use yaml_serde::Value;
 
 use crate::commands::elf::{compact, serialize_to_yaml_string, serialize_uncompacted};
@@ -16,7 +16,9 @@ use crate::commands::elf::{compact, serialize_to_yaml_string, serialize_uncompac
 pub fn apply_change(original: &str, base: &ChipFamily, updated: &ChipFamily) -> Result<String> {
     let base_yaml = serialize_uncompacted(base)?;
     let updated_yaml = serialize_uncompacted(updated)?;
-    let edited = apply_yaml_change(original, &base_yaml, &updated_yaml)?;
+    let edited = YamlEdit::new(original, &base_yaml, &updated_yaml)?
+        .file
+        .to_string();
     check_describes(&edited, updated)?;
     Ok(edited)
 }
@@ -24,14 +26,289 @@ pub fn apply_change(original: &str, base: &ChipFamily, updated: &ChipFamily) -> 
 /// Edits `original`, the YAML text of `family`, towards the output of
 /// [`serialize_to_yaml_string`]: it drops default values and sorts the memory regions.
 ///
-/// Values that parse the same, like `0x08000000` and `0x8000000`, keep their spelling.
+/// Values that parse the same, like `0x08000000` and `0x8000000`, keep their spelling, but a
+/// decimal number becomes hexadecimal where the serializer writes it so.
+/// Block sequences lose their indentation under the key, as in the serializer output.
+/// Flow collections become block collections, unless they are empty or a comment
+/// would be lost.
+/// Empty lines are removed.
 /// Fails if the edited text does not describe `family` with sorted regions and merged flash
 /// algorithms.
 pub fn reformat(original: &str, family: &ChipFamily) -> Result<String> {
     let reformatted = serialize_to_yaml_string(family)?;
-    let edited = apply_yaml_change(original, original, &reformatted)?;
+    let edit = YamlEdit::new(original, original, &reformatted)?;
+    restyle_mapping(&edit.node, &edit.new_node, &edit.file.to_string());
+    // `yaml-edit` indents the sequences that it writes, so this comes after the edits.
+    let edited = clean_up_lines(&edit.file.to_string())?;
     check_describes(&edited, &compact(family))?;
     Ok(edited)
+}
+
+/// Moves each block sequence under a mapping key to the column of the key, with the comments
+/// before its first item:
+///
+/// ```yaml
+/// cores:
+///   - main
+/// ```
+///
+/// becomes
+///
+/// ```yaml
+/// cores:
+/// - main
+/// ```
+///
+/// Removes the empty lines that are not part of a multi-line scalar.
+fn clean_up_lines(yaml: &str) -> Result<String> {
+    let (_file, node) = parse_mapping(yaml)?;
+
+    let lines: Vec<&str> = yaml.split_inclusive('\n').collect();
+    let line_starts = line_starts(&lines);
+    let mut dedents = vec![0; lines.len()];
+    unindent_mapping(&node, &line_starts, &mut dedents);
+    let mut in_scalar = vec![false; lines.len()];
+    mark_scalar_lines(&YamlNode::Mapping(node), &line_starts, &mut in_scalar);
+
+    let mut cleaned = String::with_capacity(yaml.len());
+    for (number, (line, dedent)) in lines.into_iter().zip(dedents).enumerate() {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let content = line[indent..].trim();
+        if content.is_empty() && !in_scalar[number] {
+            continue;
+        }
+        let line = if indent >= dedent {
+            &line[dedent..]
+        } else if content.is_empty() || content.starts_with('#') {
+            // A comment left of its sequence moves as far as it can.
+            &line[indent..]
+        } else {
+            bail!("Line {} is indented less than its sequence", number + 1);
+        };
+        cleaned.push_str(line);
+    }
+    Ok(cleaned)
+}
+
+/// Adds the columns that the lines of the sequences in `node` move left to `dedents`, which
+/// holds one count for each line. `line_starts` holds the byte offset of each line.
+fn unindent_mapping(node: &Mapping, line_starts: &[usize], dedents: &mut [usize]) {
+    for entry in node.entries() {
+        let (Some(key), Some(value)) = (entry.key_node(), entry.value_node()) else {
+            continue;
+        };
+        if let YamlNode::Sequence(sequence) = &value
+            && !sequence.is_flow_style()
+        {
+            let (key_line, key_column) = position(line_starts, key.byte_range().start);
+            let range = sequence.byte_range();
+            let (_, first_column) = position(line_starts, range.start);
+            let (last_line, _) = position(line_starts, range.end.saturating_sub(1));
+            // The lines after the key, so that the comments before the first item move too.
+            for dedent in &mut dedents[key_line + 1..=last_line] {
+                *dedent += first_column.saturating_sub(key_column);
+            }
+        }
+        unindent_node(&value, line_starts, dedents);
+    }
+}
+
+fn unindent_node(node: &YamlNode, line_starts: &[usize], dedents: &mut [usize]) {
+    match node {
+        YamlNode::Mapping(node) => unindent_mapping(node, line_starts, dedents),
+        YamlNode::Sequence(node) => {
+            for item in node.values() {
+                unindent_node(&item, line_starts, dedents);
+            }
+        }
+        YamlNode::TaggedNode(node) => {
+            if let Some(node) = node.as_mapping() {
+                unindent_mapping(&node, line_starts, dedents);
+            }
+        }
+        YamlNode::Scalar(_) | YamlNode::Alias(_) => {}
+    }
+}
+
+/// Writes the values of `node` in the style that they have in `formatted`, which holds the same
+/// values. `text` is the file before the first change.
+fn restyle_mapping(node: &Mapping, formatted: &Mapping, text: &str) {
+    // A flow collection cannot hold the block collections of `formatted`.
+    if node.is_flow_style() {
+        return;
+    }
+
+    // `Mapping::get` is too slow to call for each key.
+    let mut formatted_entries: Vec<_> = formatted.entries().collect();
+    let entries: Vec<_> = node.entries().collect();
+    // Walk from the end, so that the changes do not move the values still to be changed.
+    for entry in entries.into_iter().rev() {
+        let key = key_text(&entry);
+        let Some(position) = formatted_entries
+            .iter()
+            .position(|formatted| key_text(formatted) == key)
+        else {
+            continue;
+        };
+        let formatted_entry = formatted_entries.remove(position);
+        let (Some(key), Some(value), Some(formatted_value)) = (
+            entry.key_node(),
+            entry.value_node(),
+            formatted_entry.value_node(),
+        ) else {
+            continue;
+        };
+        if !has_other_style(&value, &formatted_value) {
+            restyle_node(&value, &formatted_value, text);
+        } else if keeps_comments(text, key.byte_range().start as usize, &value) {
+            entry.set_value(&formatted_value, false);
+        }
+    }
+}
+
+fn key_text(entry: &MappingEntry) -> Option<String> {
+    let YamlNode::Scalar(key) = entry.key_node()? else {
+        return None;
+    };
+    Some(key.as_string())
+}
+
+fn restyle_node(node: &YamlNode, formatted: &YamlNode, text: &str) {
+    match (node, formatted) {
+        (YamlNode::Mapping(node), YamlNode::Mapping(formatted)) => {
+            restyle_mapping(node, formatted, text);
+        }
+        (YamlNode::Sequence(node), YamlNode::Sequence(formatted)) if !node.is_flow_style() => {
+            let items: Vec<_> = node.values().zip(formatted.values()).collect();
+            for (index, (item, formatted_item)) in items.into_iter().enumerate().rev() {
+                if !has_other_style(&item, &formatted_item) {
+                    restyle_node(&item, &formatted_item, text);
+                } else if keeps_comments(text, dash_line(text, &item), &item) {
+                    node.set(index, &formatted_item);
+                }
+            }
+        }
+        (YamlNode::TaggedNode(node), YamlNode::TaggedNode(formatted)) => {
+            if let (Some(node), Some(formatted)) = (node.as_mapping(), formatted.as_mapping()) {
+                restyle_mapping(&node, &formatted, text);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `node` is written in another style than `formatted`, which holds the same value.
+fn has_other_style(node: &YamlNode, formatted: &YamlNode) -> bool {
+    let is_flow_mapping = |node: &Mapping| node.is_flow_style() && !node.is_empty();
+    match (node, formatted) {
+        (YamlNode::Mapping(node), _) => is_flow_mapping(node),
+        (YamlNode::Sequence(node), _) => node.is_flow_style() && !node.is_empty(),
+        (YamlNode::TaggedNode(node), _) => {
+            node.as_mapping().is_some_and(|node| is_flow_mapping(&node))
+        }
+        (YamlNode::Scalar(node), YamlNode::Scalar(formatted)) => {
+            let is_decimal = node.value().bytes().all(|byte| byte.is_ascii_digit());
+            is_decimal && formatted.value().starts_with("0x")
+        }
+        _ => false,
+    }
+}
+
+/// Whether the comments in `text` survive when `value` is replaced. `start` is the offset of its
+/// key, or of the line of its dash.
+fn keeps_comments(text: &str, start: usize, value: &YamlNode) -> bool {
+    let end = value.byte_range().end as usize;
+    // `yaml-edit` keeps a comment after a value that is on the line of its key or dash.
+    if !text[start..end].trim_end().contains('\n') {
+        return true;
+    }
+    let line_end = text[end..].find('\n').map_or(text.len(), |len| end + len);
+    !text[start..line_end].contains('#')
+}
+
+/// The offset of the line that holds the dash of the block sequence item `item`.
+fn dash_line(text: &str, item: &YamlNode) -> usize {
+    let mut line_start = item.byte_range().start as usize;
+    loop {
+        line_start = text[..line_start]
+            .rfind('\n')
+            .map_or(0, |newline| newline + 1);
+        if line_start == 0 || text[line_start..].trim_start().starts_with('-') {
+            return line_start;
+        }
+        line_start -= 1;
+    }
+}
+
+/// Marks the lines that the scalars in `node` continue on after their first line.
+fn mark_scalar_lines(node: &YamlNode, line_starts: &[usize], in_scalar: &mut [bool]) {
+    match node {
+        YamlNode::Mapping(node) => {
+            for value in node.entries().filter_map(|entry| entry.value_node()) {
+                mark_scalar_lines(&value, line_starts, in_scalar);
+            }
+        }
+        YamlNode::Sequence(node) => {
+            for item in node.values() {
+                mark_scalar_lines(&item, line_starts, in_scalar);
+            }
+        }
+        YamlNode::TaggedNode(node) => {
+            if let Some(node) = node.as_mapping() {
+                mark_scalar_lines(&YamlNode::Mapping(node), line_starts, in_scalar);
+            }
+        }
+        // `byte_range` is slow, so it is only called where it is needed.
+        YamlNode::Scalar(node) if node.value().contains('\n') => {
+            let start = node.byte_range().start;
+            let (first_line, _) = position(line_starts, start);
+            let (last_line, _) = position(line_starts, start + content_len(node) as u32 - 1);
+            in_scalar[first_line + 1..=last_line].fill(true);
+        }
+        YamlNode::Scalar(_) | YamlNode::Alias(_) => {}
+    }
+}
+
+/// The length of the text of `scalar`, without the empty lines after it that are not part of its
+/// value.
+fn content_len(scalar: &Scalar) -> usize {
+    let text = scalar.value();
+    let keeps_trailing_lines =
+        scalar.is_block() && text.lines().next().is_some_and(|line| line.contains('+'));
+    if keeps_trailing_lines {
+        text.len()
+    } else {
+        text.trim_end().len()
+    }
+}
+
+/// Parses `yaml` and returns its top level mapping, which edits the returned file.
+fn parse_mapping(yaml: &str) -> Result<(YamlFile, Mapping)> {
+    // `YamlFile` keeps the comments before the document start, `Document` rejects them.
+    let file = YamlFile::from_str(yaml).context("Failed to parse the target description")?;
+    let Some(node) = file.document().and_then(|doc| doc.as_mapping()) else {
+        bail!("A target description must be a mapping");
+    };
+    Ok((file, node))
+}
+
+/// The byte offset of each line.
+fn line_starts(lines: &[&str]) -> Vec<usize> {
+    lines
+        .iter()
+        .scan(0, |start, line| {
+            let line_start = *start;
+            *start += line.len();
+            Some(line_start)
+        })
+        .collect()
+}
+
+/// The line and the byte column of `offset`, both counted from 0.
+fn position(line_starts: &[usize], offset: u32) -> (usize, usize) {
+    let offset = offset as usize;
+    let line = line_starts.partition_point(|&start| start <= offset) - 1;
+    (line, offset - line_starts[line])
 }
 
 fn check_describes(edited: &str, family: &ChipFamily) -> Result<()> {
@@ -43,26 +320,35 @@ fn check_describes(edited: &str, family: &ChipFamily) -> Result<()> {
     Ok(())
 }
 
-/// Applies the difference between `base` and `updated` to `original`.
-fn apply_yaml_change(original: &str, base: &str, updated: &str) -> Result<String> {
-    let base: Value = yaml_serde::from_str(base).context("Failed to parse the base")?;
-    let new: Value = yaml_serde::from_str(updated).context("Failed to parse the update")?;
+/// A parsed target description, edited to hold the values of an updated one.
+struct YamlEdit {
+    file: YamlFile,
+    /// The top level mapping of `file`.
+    node: Mapping,
+    /// The top level mapping of the updated description.
+    new_node: Mapping,
+}
 
-    // `YamlFile` keeps the comments before the document start, `Document` rejects them.
-    let file = YamlFile::from_str(original).context("Failed to parse the original")?;
-    let new_file = YamlFile::from_str(updated).context("Failed to parse the update")?;
-    let (Some(node), Some(new_node), Value::Mapping(base), Value::Mapping(new)) = (
-        file.document().and_then(|doc| doc.as_mapping()),
-        new_file.document().and_then(|doc| doc.as_mapping()),
-        &base,
-        &new,
-    ) else {
-        bail!("A target description must be a mapping");
-    };
+impl YamlEdit {
+    /// Applies the difference between `base` and `updated` to `original`.
+    fn new(original: &str, base: &str, updated: &str) -> Result<Self> {
+        let base: Value = yaml_serde::from_str(base).context("Failed to parse the base")?;
+        let new: Value = yaml_serde::from_str(updated).context("Failed to parse the update")?;
 
-    update_mapping(&node, &new_node, base, new);
+        let (file, node) = parse_mapping(original)?;
+        let (_, new_node) = parse_mapping(updated)?;
+        let (Value::Mapping(base), Value::Mapping(new)) = (&base, &new) else {
+            bail!("A target description must be a mapping");
+        };
 
-    Ok(file.to_string())
+        update_mapping(&node, &new_node, base, new);
+
+        Ok(Self {
+            file,
+            node,
+            new_node,
+        })
+    }
 }
 
 /// Edits `node` in place. Returns `false` if the caller must replace it with `new_node`.
@@ -474,7 +760,61 @@ variants:
     range:
       start: 0x20000000
       end: 0x20004000
-    cores: [main]
+    cores:
+    - main
+"
+        );
+    }
+
+    #[test]
+    fn reformat_unindents_sequences() {
+        let original = "\
+name: Test Family
+variants:
+  # The chip
+  - name: Test Chip
+    cores:
+      - name: main
+        type: armv8m
+        core_access_options: !Arm
+          ap: !v1 0
+
+    memory_map:
+# The flash
+      - !Nvm
+        range:
+          start: 0x08000000 # Leading zeros stay
+          end: 0x08010000
+        cores:
+          - main
+        access:
+          boot: true
+";
+        let family: ChipFamily = yaml_serde::from_str(original).unwrap();
+
+        let reformatted = reformat(original, &family).unwrap();
+        assert_eq!(
+            reformatted,
+            "\
+name: Test Family
+variants:
+# The chip
+- name: Test Chip
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 0
+  memory_map:
+# The flash
+  - !Nvm
+    range:
+      start: 0x08000000 # Leading zeros stay
+      end: 0x08010000
+    cores:
+    - main
+    access:
+      boot: true
 "
         );
     }
@@ -520,6 +860,182 @@ flash_algorithms:
             reformatted,
             original.replace("  stack_overflow_check: true # The default\n", "")
         );
+    }
+
+    #[test]
+    fn reformat_restyles_values() {
+        let original = "\
+# Before the document
+
+name: Test Family
+variants:
+- name: Test Chip
+  cores:
+  - {name: main, type: armv8m, core_access_options: !Arm {ap: !v1 0}} # The core
+
+  memory_map:
+  - !Nvm {range: {start: 0x08000000, end: 134283264}, cores: [main]}
+  flash_algorithms: [algo] # The algorithm
+  rtt_scan_ranges: []
+flash_algorithms:
+- name: algo
+  description: |
+    First paragraph
+
+    Second paragraph
+
+
+  # The entry point
+  pc_program_page: 1
+  flash_properties:
+    address_range: {start: 0x08000000, end: 0x08010000}
+    page_size: 256
+    erased_byte_value: 255
+    program_page_timeout: 100
+    erase_sector_timeout: 1000
+    sectors: [{size: 4096, address: 0}]
+  cores: [
+    main, # Kept with its comment
+  ]
+
+";
+        let family: ChipFamily = yaml_serde::from_str(original).unwrap();
+
+        let reformatted = reformat(original, &family).unwrap();
+        assert_eq!(
+            reformatted,
+            "\
+# Before the document
+name: Test Family
+variants:
+- name: Test Chip
+  cores:
+  - # The core
+    name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 0
+  memory_map:
+  - !Nvm
+    range:
+      start: 0x8000000
+      end: 0x8010000
+    cores:
+    - main
+  flash_algorithms: # The algorithm
+  - algo
+  rtt_scan_ranges: []
+flash_algorithms:
+- name: algo
+  description: |
+    First paragraph
+
+    Second paragraph
+  # The entry point
+  pc_program_page: 0x1
+  flash_properties:
+    address_range:
+      start: 0x8000000
+      end: 0x8010000
+    page_size: 0x100
+    erased_byte_value: 0xff
+    program_page_timeout: 100
+    erase_sector_timeout: 1000
+    sectors:
+    - size: 0x1000
+      address: 0x0
+  cores: [
+    main, # Kept with its comment
+  ]
+"
+        );
+    }
+
+    #[test]
+    fn reformat_keeps_flow_collections_with_comments() {
+        let original = "\
+name: Test Family
+variants:
+- name: Test Chip
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 0
+  memory_map:
+  - !Nvm {
+      range: {start: 0x08000000, end: 0x08010000}, # The range
+      cores: [main]
+    }
+  - !Nvm
+    # The second bank
+    {range: {start: 0x08010000, end: 0x08020000}, cores: [main]}
+  - !Ram
+    range:
+      start:
+        # The start
+        536870912
+      end: 0x20004000
+    cores:
+      # Before the value
+      [main]
+  - !Ram
+    range:
+      start: # Not 805306369
+        # The start
+        805306368
+      end: 0x30001000
+    cores: [
+      main
+    ] # After the value
+  flash_algorithms:
+  - algo
+flash_algorithms:
+- name: algo
+  description: Test algorithm
+  pc_program_page: 0x1
+  flash_properties:
+    address_range:
+      start: 0x08000000
+      end: 0x08010000
+    page_size: 0x400
+    erased_byte_value: 0xff
+    program_page_timeout: 100
+    erase_sector_timeout: 1000
+    sectors:
+    - {size: 0x1000,
+       address: 0x0} # The small sectors
+    - # The large sectors
+      # at the end
+      {size: 0x2000, address: 0x8000}
+";
+        let family: ChipFamily = yaml_serde::from_str(original).unwrap();
+
+        assert_eq!(reformat(original, &family).unwrap(), original);
+    }
+
+    #[test]
+    fn reformat_restyles_quoted_keys() {
+        let original = "\
+name: Test Family
+variants:
+- name: Test Chip
+  cores:
+  - name: main
+    type: armv8m
+    core_access_options: !Arm
+      ap: !v1 0
+  memory_map:
+  - !Nvm
+    range:
+      start: 0x08000000
+      end: 0x08010000
+    \"cores\": [main]
+";
+        let family: ChipFamily = yaml_serde::from_str(original).unwrap();
+
+        let reformatted = reformat(original, &family).unwrap();
+        assert_eq!(reformatted, original.replace(" [main]", "\n    - main"));
     }
 
     #[test]

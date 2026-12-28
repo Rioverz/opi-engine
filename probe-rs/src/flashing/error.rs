@@ -36,7 +36,7 @@ pub enum FlashError {
         run_error: Option<Box<FlashError>>,
     },
     /// No flash algorithm was found by the given name.
-    #[error("The {name} target has no flash algorithm called {name}")]
+    #[error("The {name} target has no flash algorithm called {algo_name}")]
     AlgorithmNotFound {
         /// The name of the target.
         name: String,

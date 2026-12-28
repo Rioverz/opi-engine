@@ -1,9 +1,9 @@
 //! Common functions and data types for Cortex-M core variants
 
-use super::Dfsr;
+use super::{CortexMState, Dfsr};
 use crate::memory::{Operation, OperationKind};
 use crate::{
-    CoreInterface, Error, MemoryMappedRegister,
+    CoreInterface, CoreStatus, Error, MemoryMappedRegister,
     architecture::arm::{ArmError, memory::ArmMemoryInterface},
     core::{RegisterId, VectorCatchCondition},
     memory_mapped_bitfield_register,
@@ -55,10 +55,12 @@ impl Dhcsr {
 memory_mapped_bitfield_register! {
     /// Debug Exception and Monitor Control Register, DEMCR
     ///
-    /// Only the vector catch bits common to ARMv6-M and ARMv7-M are modelled here.
+    /// Only the vector catch bits that probe-rs uses are modelled here.
     pub struct Demcr(pub u32);
     0xE000_EDFC, "DEMCR",
     impl From;
+    /// ARMv8-M with the security extension only.
+    pub vc_sferr, set_vc_sferr: 11;
     pub vc_harderr, set_vc_harderr: 10;
     pub vc_corereset, set_vc_corereset: 0;
 }
@@ -235,6 +237,53 @@ pub(crate) fn write_core_reg(
     wait_for_core_register_transfer(memory, Duration::from_millis(100))
 }
 
+/// Read DHCSR, and DFSR when DHCSR shows the core halted.
+///
+/// With `expect_halt`, both are read in one batch. Otherwise DFSR is read only after DHCSR shows
+/// a halt, so a probe that cannot batch polls a running core with one access. DHCSR is read
+/// first: a halt between the two reads shows as running, and leaves DFSR for the next call.
+pub(crate) fn read_debug_status(
+    memory: &mut dyn ArmMemoryInterface,
+    expect_halt: bool,
+) -> Result<(Dhcsr, Option<Dfsr>), ArmError> {
+    let mut dhcsr = 0u32;
+    let mut dfsr = 0u32;
+    if expect_halt {
+        memory.execute_operations(&mut [
+            Operation::new(
+                Dhcsr::get_mmio_address(),
+                OperationKind::Read32(std::slice::from_mut(&mut dhcsr)),
+            ),
+            Operation::new(
+                Dfsr::get_mmio_address(),
+                OperationKind::Read32(std::slice::from_mut(&mut dfsr)),
+            ),
+        ])?;
+    } else {
+        dhcsr = memory.read_word_32(Dhcsr::get_mmio_address())?;
+    }
+
+    let dhcsr = Dhcsr(dhcsr);
+    if !dhcsr.s_halt() {
+        return Ok((dhcsr, None));
+    }
+    if !expect_halt {
+        dfsr = memory.read_word_32(Dfsr::get_mmio_address())?;
+    }
+    Ok((dhcsr, Some(Dfsr(dfsr))))
+}
+
+/// Clear DFSR, unless `dfsr`, its value as read, has no bit set.
+pub(crate) fn clear_dfsr_if_set(
+    memory: &mut dyn ArmMemoryInterface,
+    dfsr: Dfsr,
+) -> Result<(), ArmError> {
+    if dfsr.0 == 0 {
+        return Ok(());
+    }
+    clear_dfsr(memory)
+}
+
 /// Leave Debug state, either running freely or stepping one instruction.
 ///
 /// A single DHCSR write cannot clear C_HALT and change C_MASKINTS, so C_MASKINTS is settled in
@@ -302,40 +351,146 @@ pub(crate) fn clear_step_before_reset(
     memory.flush()
 }
 
-/// Set DHCSR.C_DEBUGEN, keeping the debug key so the write is not ignored.
+/// Set DHCSR.C_DEBUGEN. While it is clear, the other control bits can read as anything, so they are
+/// not written back.
 pub(crate) fn enable_halting_debug(memory: &mut dyn ArmMemoryInterface) -> Result<(), ArmError> {
-    let mut dhcsr = Dhcsr(memory.read_word_32(Dhcsr::get_mmio_address())?);
+    if Dhcsr(memory.read_word_32(Dhcsr::get_mmio_address())?).c_debugen() {
+        return Ok(());
+    }
+    let mut dhcsr = Dhcsr(0);
     dhcsr.set_c_debugen(true);
     dhcsr.enable_write();
     memory.write_word_32(Dhcsr::get_mmio_address(), dhcsr.into())
 }
 
-/// Enable or disable a vector catch condition.
-///
-/// ARMv6-M and ARMv7-M only. ARMv8-M also has VC_SFERR and keeps its own copy.
-pub(crate) fn set_vector_catch(
-    memory: &mut dyn ArmMemoryInterface,
-    condition: VectorCatchCondition,
-    enable: bool,
-) -> Result<(), Error> {
-    let mut demcr = Demcr(memory.read_word_32(Demcr::get_mmio_address())?);
+/// The DEMCR bits of a vector catch condition. `security` is true if the core has the ARMv8-M
+/// security extension.
+fn vector_catch_bits(condition: VectorCatchCondition, security: bool) -> Result<u32, Error> {
+    let mut demcr = Demcr(0);
     match condition {
-        VectorCatchCondition::HardFault => demcr.set_vc_harderr(enable),
-        VectorCatchCondition::CoreReset => demcr.set_vc_corereset(enable),
+        VectorCatchCondition::HardFault => demcr.set_vc_harderr(true),
+        VectorCatchCondition::CoreReset => demcr.set_vc_corereset(true),
         VectorCatchCondition::All => {
-            demcr.set_vc_harderr(enable);
-            demcr.set_vc_corereset(enable);
+            demcr.set_vc_harderr(true);
+            demcr.set_vc_corereset(true);
+            demcr.set_vc_sferr(security);
         }
+        VectorCatchCondition::SecureFault if security => demcr.set_vc_sferr(true),
         VectorCatchCondition::SecureFault => {
-            return Err(Error::Arm(ArmError::ArchitectureRequired(&["ARMv8"])));
+            return Err(Error::Arm(ArmError::ExtensionRequired(&["Security"])));
         }
         VectorCatchCondition::Svc | VectorCatchCondition::Hlt => {
             return Err(Error::NotImplemented("vector catch condition Svc/Hlt"));
         }
-    };
+    }
+    Ok(demcr.into())
+}
 
-    memory.write_word_32(Demcr::get_mmio_address(), demcr.into())?;
-    Ok(())
+impl CortexMState {
+    /// Enables a vector catch, and halting debug, which it needs.
+    pub(crate) fn enable_vector_catch(
+        &mut self,
+        memory: &mut dyn ArmMemoryInterface,
+        status: &mut CoreStatus,
+        condition: VectorCatchCondition,
+        security: bool,
+    ) -> Result<(), Error> {
+        let bits = vector_catch_bits(condition, security)?;
+        self.check_debug_reset(memory, status)?;
+        enable_halting_debug(memory)?;
+        let demcr = memory.read_word_32(Demcr::get_mmio_address())?;
+        memory.write_word_32(Demcr::get_mmio_address(), demcr | bits)?;
+        self.vector_catches |= bits;
+        Ok(())
+    }
+
+    pub(crate) fn disable_vector_catch(
+        &mut self,
+        memory: &mut dyn ArmMemoryInterface,
+        condition: VectorCatchCondition,
+        security: bool,
+    ) -> Result<(), Error> {
+        let bits = vector_catch_bits(condition, security)?;
+        let demcr = memory.read_word_32(Demcr::get_mmio_address())?;
+        memory.write_word_32(Demcr::get_mmio_address(), demcr & !bits)?;
+        self.vector_catches &= !bits;
+        Ok(())
+    }
+
+    /// Turns halting debug and the vector catches on again, if C_DEBUGEN shows that the debug
+    /// logic was reset.
+    ///
+    /// A system reset keeps them, but firmware can reset a core together with its debug logic, for
+    /// example core 1 of the RP2040.
+    pub(crate) fn restore_after_debug_reset(
+        &mut self,
+        memory: &mut dyn ArmMemoryInterface,
+        status: &mut CoreStatus,
+        c_debugen: bool,
+    ) -> Result<(), Error> {
+        if c_debugen || !self.expects_halting_debug(*status) {
+            return Ok(());
+        }
+
+        tracing::debug!(
+            "The debug logic of the core was reset, restoring the watchpoints and the vector catches"
+        );
+        self.restore_after_reset(memory)?;
+        // C_DEBUGEN comes last: while it is clear, the next status read tries again.
+        enable_halting_debug(memory)?;
+        self.forget_debug_state(status);
+        Ok(())
+    }
+
+    /// Sets the vector catches again if a reset cleared them. Firmware that runs can change other
+    /// DEMCR bits at any time, so nothing is written if the catches are still on.
+    pub(crate) fn restore_vector_catches(
+        &self,
+        memory: &mut dyn ArmMemoryInterface,
+    ) -> Result<(), Error> {
+        if self.vector_catches == 0 {
+            return Ok(());
+        }
+        let demcr = memory.read_word_32(Demcr::get_mmio_address())?;
+        if demcr & self.vector_catches != self.vector_catches {
+            memory.write_word_32(Demcr::get_mmio_address(), demcr | self.vector_catches)?;
+        }
+        Ok(())
+    }
+
+    /// Sets again what a reset may have cleared: the watchpoints of the session first, then the
+    /// vector catches, as their restore returns early when no catch is on. A watchpoint that
+    /// cannot be written stays off and is logged, and the next equal set writes it. Only the
+    /// vector catches return an error.
+    pub(crate) fn restore_after_reset(
+        &mut self,
+        memory: &mut dyn ArmMemoryInterface,
+    ) -> Result<(), Error> {
+        super::dwt_watchpoint::write_back(memory, &mut self.watchpoints);
+        self.restore_vector_catches(memory)
+    }
+
+    /// Like [`Self::restore_after_reset`], for a core that runs after a reset. Some cores can not
+    /// be accessed until other firmware starts them, so an error does not fail the reset.
+    pub(crate) fn try_restore_after_reset(&mut self, memory: &mut dyn ArmMemoryInterface) {
+        if let Err(error) = self.restore_after_reset(memory) {
+            tracing::warn!("Failed to restore the vector catches after the reset: {error:?}");
+        }
+    }
+
+    /// Restores the vector catches and the watchpoints before a write that sets C_DEBUGEN,
+    /// which would hide a reset of the debug logic.
+    pub(crate) fn check_debug_reset(
+        &mut self,
+        memory: &mut dyn ArmMemoryInterface,
+        status: &mut CoreStatus,
+    ) -> Result<(), Error> {
+        if self.vector_catches == 0 && self.watchpoints.is_empty() {
+            return Ok(());
+        }
+        let dhcsr = Dhcsr(memory.read_word_32(Dhcsr::get_mmio_address())?);
+        self.restore_after_debug_reset(memory, status, dhcsr.c_debugen())
+    }
 }
 
 /// Check if the current breakpoint is a semihosting call.
@@ -388,6 +543,48 @@ pub(crate) fn is_bkpt_instruction(instruction: u16) -> bool {
     instruction & BKPT_MASK == BKPT_ENCODING
 }
 
+/// Whether `run` releases the core after the step over the breakpoint it
+/// halted on, from the status that step left.
+///
+/// The step itself ends with reason `Step`, also when it passed a `BKPT` by
+/// moving the PC. `Request` after this step comes only from the halt of a
+/// core the step locked up, which `run` releases as before. Any other
+/// reason, a watchpoint among them, was raised by the step's instruction,
+/// and the core stays halted to report it.
+pub(super) fn step_lets_run_go_on(status: CoreStatus) -> bool {
+    matches!(
+        status,
+        CoreStatus::Halted(crate::HaltReason::Step | crate::HaltReason::Request)
+    )
+}
+
+/// Returns whether a step that ran a `BKPT` at the PC moves the PC past it: only after a
+/// breakpoint halt, with the PC not written since. That halt was reported with any call decoded,
+/// so moving on loses nothing. After any other halt, or a PC write, the `BKPT` had not run, and
+/// the halt it raises in the step is new. OpenOCD's step does the same, but does not look at a
+/// written PC. probe-rs upstream also keeps the PC when an enabled unit holds it, so a unit on
+/// a `BKPT` is never passed.
+pub(super) fn step_passes_bkpt(status: CoreStatus, pc_written: bool) -> bool {
+    !pc_written && matches!(status, CoreStatus::Halted(crate::HaltReason::Breakpoint(_)))
+}
+
+/// Returns whether an enabled breakpoint unit holds the PC of a halted core,
+/// so a run or a step from there would halt again at once. Reads the PC once
+/// and the breakpoint units with `units`, and nothing when the units are off.
+/// `units` reads a unit that cannot be decoded as `None`, as not at the PC.
+/// An FPBv1 unit set for the upper halfword reads back with bit 1 set, so a
+/// PC there matches it exactly.
+pub(super) fn breakpoint_unit_at_pc<C: crate::core::CoreDriver + ?Sized>(
+    core: &mut C,
+    units: impl FnOnce(&mut C) -> Result<Vec<Option<u64>>, Error>,
+) -> Result<bool, Error> {
+    if !core.hw_breakpoints_enabled() {
+        return Ok(false);
+    }
+    let pc: u64 = core.read_core_reg(core.program_counter().id)?.try_into()?;
+    Ok(units(core)?.contains(&Some(pc)))
+}
+
 /// Reads the halfword at `address` and checks if it is a `BKPT`.
 ///
 /// If the read fails we treat it as not a `BKPT`, so we never skip an instruction we couldn't read.
@@ -424,13 +621,16 @@ fn wait_for_core_register_transfer(
 
 #[cfg(test)]
 mod tests {
+    mod run_after_halt;
     mod semihosting_cache;
     mod simulated_core;
+    mod watchpoint_halt;
 
-    use super::{clear_step_before_reset, exit_halt, is_bkpt_instruction};
+    use super::{clear_step_before_reset, exit_halt, is_bkpt_instruction, vector_catch_bits};
     use crate::CoreType;
+    use crate::VectorCatchCondition;
     use crate::architecture::arm::ArmError;
-    use crate::architecture::arm::core::mock::MockProbe;
+    use crate::architecture::arm::core::{CortexMState, mock::MockProbe};
     use crate::architecture::arm::memory::ArmMemoryInterface;
     use crate::architecture::arm::sequences::DefaultArmSequence;
 
@@ -465,6 +665,28 @@ mod tests {
             }
         }
         call(&mut probe).unwrap();
+    }
+
+    #[test]
+    fn a_restore_writes_only_lost_catches() {
+        const TRCENA: u32 = 1 << 24;
+        let mut state = CortexMState::new();
+        state.vector_catches = vector_catch_bits(VectorCatchCondition::All, true).unwrap();
+        assert_eq!(state.vector_catches, 1 << 11 | 1 << 10 | 1 << 0);
+
+        let cases = [
+            vec![Op::Read(DEMCR, TRCENA | state.vector_catches)],
+            vec![
+                Op::Read(DEMCR, TRCENA),
+                Op::Write(DEMCR, TRCENA | state.vector_catches),
+            ],
+        ];
+        for ops in cases {
+            recorded(&ops, |memory| {
+                state.restore_vector_catches(memory).unwrap();
+                Ok(())
+            });
+        }
     }
 
     #[test]

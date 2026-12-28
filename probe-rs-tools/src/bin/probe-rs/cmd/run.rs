@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use crate::rpc::utils::run_loop::VectorCatchConfig;
 use probe_rs_rpc::monitor::MonitorMode;
-use probe_rs_rpc::rtt_client::ScanRegion;
 use probe_rs_rpc::test::{Test, TestDefinition};
+use probe_rs_rpc::{memory::ReadRanges, rtt_client::ScanRegion};
 use probe_rs_rpc_client::RpcClient;
 
 use crate::util::cli::format::FormatOptions;
@@ -254,7 +254,9 @@ impl Cmd {
         // Detect run mode based on ELF file
         let run_mode = detect_run_mode(&self)?;
 
-        let (file_meta, elf_meta) = parse_metadata(&self.path).await?;
+        let file_meta = parse_metadata(&self.path).await?;
+        // Report a bad mapping before the target is touched.
+        cli::parse_semihosting_options(&self.monitor_options.semihosting_file)?;
 
         // TODO: Skip attach_probe & flashing, if user only wants to list tests (only possible when using embedded_test with protocol version >= 1)
 
@@ -263,7 +265,7 @@ impl Cmd {
             target_serial: true,
             ..self.probe_options
         };
-        let session = cli::attach_probe(&client, probe_options, elf_meta, false).await?;
+        let session = cli::attach_probe(&client, probe_options, Some(&self.path), false).await?;
 
         let rtt_client = rtt_client(&session, &file_meta, &self.monitor_options).await?;
         let decoders = DecoderSettings::new(&file_meta, &self.monitor_options, Some(utc_offset));
@@ -516,7 +518,7 @@ fn detect_run_mode(cmd: &Cmd) -> anyhow::Result<RunMode> {
 fn parse_scan_region(mut src: &str) -> anyhow::Result<ScanRegion> {
     src = src.trim();
     if src.is_empty() {
-        return Ok(ScanRegion::Ranges(vec![]));
+        return Ok(ScanRegion::Ranges(ReadRanges::new(vec![])));
     }
 
     if src.eq_ignore_ascii_case("ram") {
@@ -530,7 +532,10 @@ fn parse_scan_region(mut src: &str) -> anyhow::Result<ScanRegion> {
 
     match *parts.as_slice() {
         [addr] => Ok(ScanRegion::Exact(addr)),
-        [start, end] => Ok(ScanRegion::Ranges(vec![(start, end)])),
+        [start, end] => {
+            let range = start..end;
+            Ok(ScanRegion::Ranges(ReadRanges::new(vec![range])))
+        }
         _ => anyhow::bail!("Invalid range: multiple '..'s"),
     }
 }

@@ -270,29 +270,14 @@ pub async fn core_dump(
     _header: VarHeader,
     request: CoreDumpRequest,
 ) -> RpcResult<WireCoreDump> {
+    let ranges = request.ranges.checked(ctx)?;
+
     let mut session = ctx.session(request.sessid).await;
     let mut core = lift(session.core(request.core as usize))?;
 
-    let dump = lift(CoreDump::dump_core(&mut core, request.ranges))?;
+    let dump = lift(CoreDump::dump_core(&mut core, ranges))?;
 
-    Ok(WireCoreDump {
-        registers: dump
-            .registers
-            .into_iter()
-            .map(|(id, v)| {
-                (
-                    convert::to_wire_register_id(id),
-                    convert::to_wire_register_value(v),
-                )
-            })
-            .collect(),
-        data: dump.data,
-        instruction_set: convert::to_wire_instruction_set(dump.instruction_set),
-        supports_native_64bit_access: dump.supports_native_64bit_access,
-        core_type: convert::to_wire_core_type(dump.core_type),
-        fpu_support: dump.fpu_support,
-        floating_point_register_count: dump.floating_point_register_count.map(|c| c as u64),
-    })
+    Ok(convert::to_wire_core_dump(dump))
 }
 
 /// Read the core status server-side; if it halted on a semihosting command,
@@ -461,14 +446,14 @@ fn handle_semihosting_impl(
 
 pub(crate) mod convert {
     use super::{
-        WireBreakpointCause, WireCoreInformation, WireCoreStatus, WireCoreType,
+        WireBreakpointCause, WireCoreDump, WireCoreInformation, WireCoreStatus, WireCoreType,
         WireExitErrorDetails, WireHaltReason, WireInstructionSet, WireRegisterId,
         WireRegisterValue, WireSemihostingCommand, WireSteppingMode, WireVectorCatchCondition,
         WireXlen,
     };
     use probe_rs::{
-        CoreInformation, CoreStatus, HaltReason, InstructionSet, RegisterId, RegisterValue,
-        VectorCatchCondition, Xlen,
+        CoreDump, CoreInformation, CoreStatus, HaltReason, InstructionSet, RegisterId,
+        RegisterValue, VectorCatchCondition, Xlen,
         semihosting::{ExitErrorDetails, SemihostingCommand, UnknownCommandDetails},
     };
     use probe_rs_debug::SteppingMode;
@@ -730,6 +715,22 @@ pub(crate) mod convert {
             WireCoreType::Riscv => probe_rs::CoreType::Riscv,
             WireCoreType::Riscv64 => probe_rs::CoreType::Riscv64,
             WireCoreType::Xtensa => probe_rs::CoreType::Xtensa,
+        }
+    }
+
+    pub(crate) fn to_wire_core_dump(dump: CoreDump) -> WireCoreDump {
+        WireCoreDump {
+            registers: dump
+                .registers
+                .into_iter()
+                .map(|(id, v)| (to_wire_register_id(id), to_wire_register_value(v)))
+                .collect(),
+            data: dump.data,
+            instruction_set: to_wire_instruction_set(dump.instruction_set),
+            supports_native_64bit_access: dump.supports_native_64bit_access,
+            core_type: to_wire_core_type(dump.core_type),
+            fpu_support: dump.fpu_support,
+            floating_point_register_count: dump.floating_point_register_count.map(|c| c as u64),
         }
     }
 }
