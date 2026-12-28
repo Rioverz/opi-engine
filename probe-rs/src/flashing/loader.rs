@@ -2738,7 +2738,7 @@ mod shared_ram_tests {
     // Counts the calls of a host-side flash sequence
     #[derive(Debug, Default)]
     struct FlashSequence {
-        erase_alls: AtomicUsize,
+        erase_all_calls: AtomicUsize,
         sector_erases: AtomicUsize,
         programs: AtomicUsize,
         chip_only: bool,
@@ -2747,7 +2747,7 @@ mod shared_ram_tests {
 
     impl DebugFlashSequence for FlashSequence {
         fn erase_all(&self, _session: &mut Session) -> Result<(), Error> {
-            self.erase_alls.fetch_add(1, Ordering::SeqCst);
+            self.erase_all_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -2910,7 +2910,7 @@ mod shared_ram_tests {
         });
         let run = download(&target, true);
         assert!(run.result.is_ok(), "{:?}", run.result);
-        assert_eq!(flash.erase_alls.load(Ordering::SeqCst), 1);
+        assert_eq!(flash.erase_all_calls.load(Ordering::SeqCst), 1);
         assert_eq!(flash.sector_erases.load(Ordering::SeqCst), 0);
         assert!(flash.programs.load(Ordering::SeqCst) > 0);
         assert_eq!(
@@ -2959,7 +2959,7 @@ mod shared_ram_tests {
         });
         let run = download(&target, false);
         assert!(run.result.is_ok(), "{:?}", run.result);
-        assert_eq!(flash.erase_alls.load(Ordering::SeqCst), 1);
+        assert_eq!(flash.erase_all_calls.load(Ordering::SeqCst), 1);
         assert_eq!(flash.sector_erases.load(Ordering::SeqCst), 0);
         assert!(flash.programs.load(Ordering::SeqCst) > 0);
         assert_eq!(erase_bars(&run.events), (1, 1), "{:?}", run.events);
@@ -3135,7 +3135,10 @@ mod shared_ram_tests {
             };
             let (result, effects) = loader.commit_reporting(&mut session, options);
             assert!(result.is_ok(), "{result:?}");
-            assert_eq!(flash.erase_alls.load(Ordering::SeqCst), usize::from(!held));
+            assert_eq!(
+                flash.erase_all_calls.load(Ordering::SeqCst),
+                usize::from(!held)
+            );
             assert_eq!(flash.programs.load(Ordering::SeqCst) == 0, held);
             // The compare itself starts the sequence
             assert!(effects.host_sequence_ran);
@@ -3157,7 +3160,7 @@ mod shared_ram_tests {
         });
         let run = download(&target, false);
         assert!(run.result.is_ok(), "{:?}", run.result);
-        assert_eq!(flash.erase_alls.load(Ordering::SeqCst), 0);
+        assert_eq!(flash.erase_all_calls.load(Ordering::SeqCst), 0);
         assert!(flash.programs.load(Ordering::SeqCst) > 0);
         assert!(!run.effects.erase_sequence_ran, "{:?}", run.effects);
     }
