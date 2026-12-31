@@ -153,7 +153,8 @@ pub(super) fn note_halt(memory: &mut dyn ArmMemoryInterface, table: &mut Table, 
 /// Sets DEMCR.TRCENA when it is clear. Armv6-M calls the bit DWTENA. The comparators are idle
 /// without it.
 ///
-/// It stays set until detach writes DEMCR 0, since a trace user may need it (ARMv7-M ARM C1.6.5).
+/// It stays set after detach, since a trace user may need it (ARMv7-M ARM C1.6.5). Detach turns
+/// the comparators off, so they stay idle.
 pub(super) fn enable_dwt(memory: &mut dyn ArmMemoryInterface) -> Result<(), Error> {
     let mut demcr = Demcr(memory.read_word_32(Demcr::get_mmio_address())?);
     if !demcr.trcena() {

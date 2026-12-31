@@ -55,14 +55,28 @@ impl Dhcsr {
 memory_mapped_bitfield_register! {
     /// Debug Exception and Monitor Control Register, DEMCR
     ///
-    /// Only the vector catch bits that probe-rs uses are modelled here.
+    /// Only the bits that probe-rs uses are modelled here.
     pub struct Demcr(pub u32);
     0xE000_EDFC, "DEMCR",
     impl From;
+    /// Turns the DWT and the ITM on.
+    pub trcena, set_trcena: 24;
     /// ARMv8-M with the security extension only.
     pub vc_sferr, set_vc_sferr: 11;
     pub vc_harderr, set_vc_harderr: 10;
     pub vc_corereset, set_vc_corereset: 0;
+}
+
+/// Turns off every vector catch. Firmware can use the other DEMCR bits, so they stay as they are.
+pub(crate) fn clear_vector_catches(memory: &mut dyn ArmMemoryInterface) -> Result<(), ArmError> {
+    // VC_CORERESET is bit 0, the other catches are bits 4 to 11.
+    const VECTOR_CATCHES: u32 = 0xFF1;
+
+    let demcr = memory.read_word_32(Demcr::get_mmio_address())?;
+    if demcr & VECTOR_CATCHES != 0 {
+        memory.write_word_32(Demcr::get_mmio_address(), demcr & !VECTOR_CATCHES)?;
+    }
+    Ok(())
 }
 
 memory_mapped_bitfield_register! {
@@ -783,16 +797,27 @@ mod tests {
     }
 
     #[test]
-    fn debug_core_stop_clears_dfsr_directly_before_the_dhcsr_write() {
-        let ops = [
-            Op::Write(DFSR, DFSR_ALL),
-            Op::Write(DHCSR, KEY),
-            Op::Write(DEMCR, 0),
+    fn debug_core_stop_clears_only_the_vector_catches_in_demcr() {
+        const TRCENA: u32 = 1 << 24;
+        const MON_EN: u32 = 1 << 16;
+        const VECTOR_CATCHES: u32 = 0xFF1;
+        let firmware_bits = TRCENA | MON_EN;
+        // The core can run after the DHCSR write, and DFSR is cleared directly before it.
+        let release = [Op::Write(DFSR, DFSR_ALL), Op::Write(DHCSR, KEY)];
+        let cases = [
+            vec![Op::Read(DEMCR, firmware_bits)],
+            vec![
+                Op::Read(DEMCR, firmware_bits | VECTOR_CATCHES),
+                Op::Write(DEMCR, firmware_bits),
+            ],
         ];
         let sequence = DefaultArmSequence::create();
-        recorded(&ops, |memory| {
-            sequence.debug_core_stop(memory, CoreType::Armv7m)
-        });
+        for mut ops in cases {
+            ops.extend(release);
+            recorded(&ops, |memory| {
+                sequence.debug_core_stop(memory, CoreType::Armv7m)
+            });
+        }
     }
 
     #[test]
